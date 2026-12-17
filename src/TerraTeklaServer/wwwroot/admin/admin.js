@@ -2036,36 +2036,132 @@ function historyCsv() {
   setTimeout(() => URL.revokeObjectURL(link.href), 1000);
 }
 
-// ---- Labels (docs/LABELS.md): job, what to print, the sheet positions, then print -------------
-// The page keeps its state here and redraws itself (live changes don't redraw it, so a half-typed
-// code list or a half-marked sheet is never lost).
+// ---- Labels (docs/LABELS.md): job, what to print, the sheet positions, then check and print ----
+// The page keeps its state here and redraws itself (live changes don't redraw it, so half-typed
+// assemblies or a half-marked sheet are never lost). Typing only redraws the parts that change.
 
 const labels = {
   job: '',
-  mode: 'all', // all | mark | codes
-  mark: '', // "mark|sequence" picked in mark mode
-  pieces: [], // the picked mark's labels (from /jobs/{job}/labels)
-  unticked: new Set(), // codes of the picked mark not to print
-  codesText: '', // codes mode: scanned or pasted, one per line
+  mode: 'all', // all | asm | codes
+  asmText: '', // assemblies typed: "10121601-10121610, 10121615, 1012*"
+  seqText: '', // only these sequences (all, asm)
+  pcsText: '', // only these pieces, "n of N" (all, asm)
+  codesText: '', // barcodes scanned, pasted or typed as ranges
+  all: [], // every label of the job, in print order (from /jobs/{job}/labels)
+  unticked: new Set(), // codes in the pick not to print
   used: new Set(), // positions 1-30 already used on the sheet in the printer (kept on the server)
   skip: new Set(), // free positions to leave empty this time only
   tapMeans: 'used', // what a tap on a free position does: used | skip
   last: null, // the last print: { used: [...] } to save once it printed OK
   info: null, // /labels/marks of the job
+  preview: 0, // which label of the pick the preview shows
+  previewCode: '', // the code of the label the preview shows
+  previews: new Map(), // code -> preview page (HTML), this job only
 };
 
 const SHEET = 30;
+const PICK_ROWS = 300; // pieces listed under the pick (all of them print)
 
-// The labels in the current pick (a count; codes mode counts distinct lines).
-function labelsCount() {
-  if (labels.mode === 'all') return labels.info?.total ?? 0;
-  if (labels.mode === 'mark') return labels.pieces.filter((p) => !labels.unticked.has(p.code)).length;
-  return labelsCodeList().length;
+// ---- Typed picks, like a print dialog's pages box --------------------------------------------
+// Commas (or spaces, or new lines) between items. "A-B" is a range when A and B differ only in
+// one run of digits: 10121601-10121610, B1-B12, C9227601Q1-C9227640Q1, 1-5. "to" works too.
+// * and ? are wildcards: 1012*. A mark with a dash in it (1001-C1) still matches itself.
+
+function pickTokens(text) {
+  return text.replace(/\s*[-–]\s*/g, '-').replace(/\s+to\s+/gi, '-').split(/[\s,;]+/).map((t) => t.trim()).filter(Boolean);
 }
 
-function labelsCodeList() {
-  const seen = new Set();
-  return labels.codesText.split(/[\s,;]+/).map((c) => c.trim()).filter((c) => c && !seen.has(c.toUpperCase()) && seen.add(c.toUpperCase()));
+// A test for one value between the ends of a range, or null when a and b aren't a range.
+function rangeTest(a, b) {
+  const A = a.toUpperCase().split(/(\d+)/);
+  const B = b.toUpperCase().split(/(\d+)/);
+  if (!a || !b || A.length !== B.length) return null;
+  let at = -1;
+  for (let k = 0; k < A.length; k++) {
+    if (A[k] === B[k]) continue;
+    if (k % 2 === 0 || at >= 0) return null; // text differs, or more than one number does
+    at = k;
+  }
+  if (at < 0) return null;
+  const lo = Math.min(Number(A[at]), Number(B[at]));
+  const hi = Math.max(Number(A[at]), Number(B[at]));
+  return (v) => {
+    const V = String(v).toUpperCase().split(/(\d+)/);
+    if (V.length !== A.length) return false;
+    return V.every((x, k) => (k === at ? Number(x) >= lo && Number(x) <= hi : x === A[k]));
+  };
+}
+
+function tokenTest(tok) {
+  const up = tok.toUpperCase();
+  if (/[*?]/.test(up)) {
+    const re = new RegExp(`^${up.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.')}$`);
+    return (v) => re.test(String(v).toUpperCase());
+  }
+  const ranges = [];
+  for (let i = tok.indexOf('-'); i > 0; i = tok.indexOf('-', i + 1)) {
+    const r = rangeTest(tok.slice(0, i), tok.slice(i + 1));
+    if (r) ranges.push(r);
+  }
+  return (v) => String(v).toUpperCase() === up || ranges.some((r) => r(v));
+}
+
+// The labels matching any typed item, and the items that matched nothing.
+function pickBy(list, text, field) {
+  const tests = pickTokens(text).map((tok) => ({ tok, test: tokenTest(tok), hit: false }));
+  const out = list.filter((l) => {
+    let any = false;
+    for (const t of tests) if (t.test(l[field])) { t.hit = true; any = true; }
+    return any;
+  });
+  return { out, missed: tests.filter((t) => !t.hit).map((t) => t.tok) };
+}
+
+// 1,2,3,4,7,9,10 -> "1-4, 7, 9-10"
+function rangesText(nums) {
+  const s = [...new Set(nums)].sort((a, b) => a - b);
+  const parts = [];
+  for (let i = 0; i < s.length; i++) {
+    let j = i;
+    while (j + 1 < s.length && s[j + 1] === s[j] + 1) j++;
+    parts.push(j > i ? `${s[i]}-${s[j]}` : `${s[i]}`);
+    i = j;
+  }
+  return parts.join(', ');
+}
+
+// The pick before ticks: { list, missed: { what, items }[], hint }.
+function labelsBase() {
+  const missed = [];
+  let list = [];
+  let hint = '';
+  if (labels.mode === 'all') list = labels.all;
+  else if (labels.mode === 'asm') {
+    if (!pickTokens(labels.asmText).length) hint = 'Type the assemblies to print.';
+    const r = pickBy(labels.all, labels.asmText, 'mark');
+    list = r.out;
+    if (r.missed.length) missed.push({ what: 'No assembly', items: r.missed });
+  } else {
+    if (!pickTokens(labels.codesText).length) hint = 'Scan, paste or type the barcodes to print.';
+    const r = pickBy(labels.all, labels.codesText, 'code');
+    list = r.out;
+    if (r.missed.length) missed.push({ what: 'Not on this job’s code list', items: r.missed });
+  }
+  if (labels.mode !== 'codes') {
+    if (pickTokens(labels.seqText).length) {
+      const r = pickBy(list, labels.seqText, 'sequence');
+      list = r.out;
+      if (r.missed.length) missed.push({ what: 'No sequence', items: r.missed });
+    }
+    if (pickTokens(labels.pcsText).length) list = pickBy(list, labels.pcsText, 'index').out;
+  }
+  return { list, missed, hint };
+}
+
+// What prints: the pick without the unticked pieces. Nothing while a typed item matched nothing.
+function labelsPick() {
+  const base = labelsBase();
+  return { ...base, print: base.missed.length ? [] : base.list.filter((l) => !labels.unticked.has(l.code)) };
 }
 
 // The free positions to fill on the sheet in the printer, in order (same rule as Labels.Place).
@@ -2090,110 +2186,189 @@ async function pageLabels(query) {
   const jobs = await api('/admin/codes');
   const withCodes = jobs.filter((j) => j.codes > 0).map((j) => j.job);
   const job = query.get('job') || labels.job || withCodes[0] || '';
-  if (job !== labels.job) Object.assign(labels, { job, mark: '', pieces: [], unticked: new Set(), last: null });
+  if (job !== labels.job) {
+    Object.assign(labels, { job, unticked: new Set(), last: null, preview: 0, previewCode: '', previews: new Map() });
+  }
   if (!job) {
     return `<section class="panel"><h1>Labels</h1>
       <p class="muted">No job has piece codes yet. Add them on a job’s page (Piece codes), then come back here.</p></section>`;
   }
-  const [info, state] = await Promise.all([api(`/admin/jobs/${enc(job)}/labels/marks`), api('/admin/labels/sheet-state')]);
+  const [info, state, all] = await Promise.all([
+    api(`/admin/jobs/${enc(job)}/labels/marks`), api('/admin/labels/sheet-state'), api(`/admin/jobs/${enc(job)}/labels`)]);
   labels.info = info;
+  labels.all = all;
   labels.used = new Set(state.used);
   labels.used.forEach((p) => labels.skip.delete(p));
-  if (labels.mode === 'mark' && labels.mark && !labels.pieces.length) {
-    const [mark, seq] = labels.mark.split('|');
-    labels.pieces = await api(`/admin/jobs/${enc(job)}/labels?mark=${enc(mark)}&seq=${enc(seq)}`);
-  }
   const jobOptions = (withCodes.includes(job) ? withCodes : [job, ...withCodes])
     .map((j) => `<option value="${esc(j)}"${j === job ? ' selected' : ''}>${esc(j)}</option>`).join('');
   const modeBtn = (m, text) => `<button type="button" class="seg${labels.mode === m ? ' on' : ''}" data-labels-mode="${m}" aria-pressed="${labels.mode === m}">${text}</button>`;
   const missing = [info.missingDescription ? `${num(info.missingDescription)} without a description` : '', info.missingWeight ? `${num(info.missingWeight)} without a weight` : ''].filter(Boolean);
   return `<section class="panel labels-page">
-      <h1>Labels</h1>
-      <p class="muted">Piece labels on Avery 5160 sheets (30 to a sheet, 3 across, 10 down): the barcode on top, then the mark, sequence, description, qty, weight and job.</p>
-      <div class="label-form">
-        <label>Job <select id="labels-job">${jobOptions}</select></label>
+      <div class="labels-head">
+        <h1>Labels</h1>
+        <label class="labels-job">Job <select id="labels-job">${jobOptions}</select></label>
+        <span class="muted">${num(info.total)} piece code${info.total === 1 ? '' : 's'}, ${num(info.marks.length)} assembl${info.marks.length === 1 ? 'y' : 'ies'} · Avery 5160 (30 to a sheet)</span>
       </div>
-      <p class="muted">${num(info.total)} piece code${info.total === 1 ? '' : 's'} on job ${esc(job)}, ${num(info.marks.length)} mark${info.marks.length === 1 ? '' : 's'}.${missing.length ? ` <span class="warn-text">${esc(missing.join(', '))}: import the code list again with Description and Weight columns, or upload the job’s BOM.</span>` : ''}</p>
-      <h2>What to print</h2>
-      <div class="segs" role="group" aria-label="What to print">${modeBtn('all', 'Whole job')}${modeBtn('mark', 'One assembly')}${modeBtn('codes', 'Chosen barcodes')}</div>
-      ${labelsPickHtml()}
-      <h2>The sheet in the printer</h2>
-      <p class="muted">Tap the positions already peeled off, so the labels go into the free ones. The server remembers the sheet between prints.</p>
-      <div class="segs small" role="group" aria-label="A tap on a free position">
-        <span class="muted">A tap marks a position</span>
-        <button type="button" class="seg${labels.tapMeans === 'used' ? ' on' : ''}" data-labels-tap="used">Used</button>
-        <button type="button" class="seg${labels.tapMeans === 'skip' ? ' on' : ''}" data-labels-tap="skip">Leave empty this time</button>
+      ${missing.length ? `<p class="warn-text">${esc(missing.join(', '))}: import the code list again with Description and Weight columns, or upload the job’s BOM.</p>` : ''}
+      <div class="labels-grid">
+        <div class="labels-main">
+          <h2><span class="step">1</span> What to print</h2>
+          <div class="segs" role="group" aria-label="What to print">${modeBtn('all', 'Whole job')}${modeBtn('asm', 'Assemblies')}${modeBtn('codes', 'Barcodes')}</div>
+          ${labelsPickHtml()}
+          <div id="labels-pick-note"></div>
+          <div id="labels-pick-list"></div>
+          <h2><span class="step">2</span> The sheet in the printer</h2>
+          <p class="muted">Tap the positions already peeled off, or type them. The labels go into the free ones. The server remembers the sheet between prints.</p>
+          <div class="pick-fields">
+            <div class="field"><label for="labels-used">Used positions</label>
+              <input id="labels-used" type="text" inputmode="numeric" autocomplete="off" spellcheck="false" placeholder="none, e.g. 1-12, 15"></div>
+            <div class="field narrow"><label for="labels-start">Or start at</label>
+              <input id="labels-start" type="number" min="1" max="30" inputmode="numeric" placeholder="1-30"></div>
+            <button class="btn" type="button" data-labels-new-sheet>New sheet</button>
+          </div>
+          <div class="segs small" role="group" aria-label="A tap on a free position">
+            <span class="muted">A tap marks a position</span>
+            <button type="button" class="seg${labels.tapMeans === 'used' ? ' on' : ''}" data-labels-tap="used">Used</button>
+            <button type="button" class="seg${labels.tapMeans === 'skip' ? ' on' : ''}" data-labels-tap="skip">Leave empty this time</button>
+          </div>
+          <div class="sheet-picker" id="sheet-picker" aria-label="Label positions, row by row"></div>
+          <p class="legend muted"><span class="slot-key print"></span> gets a label <span class="slot-key free"></span> free <span class="slot-key used"></span> used <span class="slot-key skip"></span> left empty</p>
+        </div>
+        <aside class="labels-side">
+          <h2><span class="step">3</span> Check and print</h2>
+          <div class="label-preview"><iframe id="labels-preview" sandbox="allow-scripts" title="What the label looks like" tabindex="-1"></iframe></div>
+          <div class="preview-nav">
+            <button class="btn" type="button" data-labels-step="-1" aria-label="Previous label">‹</button>
+            <span id="labels-preview-info" class="muted"></span>
+            <button class="btn" type="button" data-labels-step="1" aria-label="Next label">›</button>
+          </div>
+          <p id="labels-summary"></p>
+          <button class="btn primary print-btn" type="button" data-labels-print>Print</button>
+          <div id="labels-out">${labels.last ? labelsAfterPrintHtml() : ''}</div>
+        </aside>
       </div>
-      <div class="sheet-picker" id="sheet-picker" aria-label="Label positions, row by row"></div>
-      <p class="legend muted"><span class="slot-key print"></span> gets a label <span class="slot-key free"></span> free <span class="slot-key used"></span> used <span class="slot-key skip"></span> left empty</p>
-      <p class="muted" id="labels-summary"></p>
-      <p class="codes-actions">
-        <button class="btn primary" type="button" data-labels-print>Print</button>
-        <button class="btn" type="button" data-labels-new-sheet>New sheet (all free)</button>
-      </p>
-      <div id="labels-out">${labels.last ? labelsAfterPrintHtml() : ''}</div>
     </section>`;
 }
 
 function labelsPickHtml() {
-  if (labels.mode === 'all') return `<p>Every piece code of the job, by mark and sequence.</p>`;
+  const filters = `<div class="pick-fields">
+      <div class="field"><label for="labels-seq">Only sequences</label>
+        <input id="labels-seq" type="text" autocomplete="off" spellcheck="false" placeholder="all, e.g. 1012, 1015-1018" value="${esc(labels.seqText)}"></div>
+      <div class="field"><label for="labels-pcs">Only pieces (QTY n of N)</label>
+        <input id="labels-pcs" type="text" inputmode="numeric" autocomplete="off" spellcheck="false" placeholder="all, e.g. 1-3, 7" value="${esc(labels.pcsText)}"></div>
+    </div>`;
+  const how = '<p class="hint">Commas between, a dash for a range, <code>*</code> for anything: <code>10121601-10121610, 10121615, 1012*</code></p>';
+  if (labels.mode === 'all') return `<p>Every piece code of the job, by assembly and sequence.</p>${filters}`;
   if (labels.mode === 'codes') {
-    return `<div class="field"><label for="labels-codes">Scan or paste the barcodes to reprint, one per line</label>
-      <textarea id="labels-codes" rows="6" spellcheck="false" autocomplete="off" placeholder="C9227621Q1">${esc(labels.codesText)}</textarea></div>`;
+    return `<div class="field"><label for="labels-codes">Barcodes to print (scan, paste or type; ranges work too)</label>
+      <textarea id="labels-codes" rows="5" spellcheck="false" autocomplete="off" placeholder="C9227621Q1&#10;C9227630Q1-C9227640Q1">${esc(labels.codesText)}</textarea></div>
+      <p class="hint">One per line or commas between. <code>C9227630Q1-C9227640Q1</code> prints every code in between that is on the job.</p>`;
   }
-  const opts = labels.info.marks.map((m) => {
-    const v = `${m.mark}|${m.sequence}`;
-    return `<option value="${esc(v)}"${v === labels.mark ? ' selected' : ''}>${esc(m.mark)} · seq ${esc(m.sequence || '—')} · ${num(m.count)} pc${m.count === 1 ? '' : 's'}</option>`;
-  }).join('');
-  const rows = labels.pieces.map((p) => `<tr>
-      <td><label class="check"><input type="checkbox" data-labels-piece="${esc(p.code)}"${labels.unticked.has(p.code) ? '' : ' checked'}> <code>${esc(p.code)}</code></label></td>
-      <td class="num" data-v="${p.index}">${p.index} of ${p.of}</td>
-      <td class="wrap">${esc(p.description ?? '')}</td>
-      <td class="num" data-v="${p.weight ?? ''}">${p.weight == null ? '' : lbs(p.weight)}</td></tr>`).join('');
-  return `<div class="label-form"><label>Assembly (mark) <select id="labels-mark"><option value="">Pick one…</option>${opts}</select></label></div>
-    ${labels.pieces.length ? `<p class="codes-actions"><button class="btn" type="button" data-labels-tick="all">Tick all</button> <button class="btn" type="button" data-labels-tick="none">Tick none</button></p>
-    <div class="table-wrap"><table class="small"><thead><tr><th>Barcode</th><th>Qty</th><th>Description</th><th>Weight</th></tr></thead><tbody>${rows}</tbody></table></div>` : ''}`;
+  const chips = labels.info.marks
+    .filter((m, i, a) => a.findIndex((x) => x.mark === m.mark) === i)
+    .map((m) => `<button type="button" class="chip" data-labels-add="${esc(m.mark)}">${esc(m.mark)}</button>`).join('');
+  return `<div class="field"><label for="labels-asm">Assemblies (marks)</label>
+      <input id="labels-asm" class="big-input" type="text" autocomplete="off" spellcheck="false" placeholder="10121601-10121610, 10121615" value="${esc(labels.asmText)}"></div>
+    ${how}
+    <details class="asm-list"><summary>Or tap them: the job’s ${num(labels.info.marks.length)} assembl${labels.info.marks.length === 1 ? 'y' : 'ies'}</summary><div class="chips">${chips}</div></details>
+    ${filters}`;
 }
 
-// Redraws the sheet grid, the summary and the Print button in place (no page redraw).
-function labelsRefresh() {
+// The pieces in the pick, with ticks (the first PICK_ROWS of them; the rest print all the same).
+function labelsListHtml(base) {
+  if (!base.list.length) return '';
+  const shown = base.list.slice(0, PICK_ROWS);
+  const rows = shown.map((p) => `<tr${p.code === labels.previewCode ? ' class="on"' : ''}>
+      <td><label class="check"><input type="checkbox" data-labels-piece="${esc(p.code)}"${labels.unticked.has(p.code) ? '' : ' checked'}> <code>${esc(p.code)}</code></label></td>
+      <td><b>${esc(p.mark)}</b></td><td>${esc(p.sequence || '—')}</td>
+      <td class="num">${p.index} of ${p.of}</td>
+      <td class="wrap">${esc(p.description ?? '')}</td>
+      <td class="num">${p.weight == null ? '' : lbs(p.weight)}</td>
+      <td><button class="btn btn-small" type="button" data-labels-show="${esc(p.code)}">Preview</button></td></tr>`).join('');
+  return `<p class="codes-actions"><button class="btn btn-small" type="button" data-labels-tick="all">Tick all</button> <button class="btn btn-small" type="button" data-labels-tick="none">Tick none</button>
+      <span class="muted">${num(base.list.length)} piece${base.list.length === 1 ? '' : 's'} in the pick${base.list.length > PICK_ROWS ? `, the first ${num(PICK_ROWS)} listed` : ''}</span></p>
+    <div class="table-wrap pick-table"><table class="small"><thead><tr><th>Barcode</th><th>Assembly</th><th>Seq</th><th>Qty</th><th>Description</th><th>Weight</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>`;
+}
+
+// Redraws everything that depends on the pick and the sheet, in place (no page redraw).
+function labelsRefresh({ list = true } = {}) {
   const grid = $('#sheet-picker');
   if (!grid) return;
-  const count = labelsCount();
+  const pick = labelsPick();
+  const count = pick.print.length;
   const spots = labelsPlace(count);
+
+  $('#labels-pick-note').innerHTML = pick.missed.map((m) => `<p class="error">${esc(m.what)}: <b>${esc(m.items.slice(0, 12).join(', '))}</b>${m.items.length > 12 ? ` and ${num(m.items.length - 12)} more` : ''}. Fix or remove ${m.items.length === 1 ? 'it' : 'them'} to print.</p>`).join('')
+    || (pick.hint ? `<p class="muted">${esc(pick.hint)}</p>` : '');
+  if (list) $('#labels-pick-list').innerHTML = labelsListHtml(pick);
+
   const onFirst = new Map(spots.filter((s) => s.sheet === 0).map((s, i) => [s.pos, i + 1]));
   grid.innerHTML = Array.from({ length: SHEET }, (_, i) => i + 1).map((p) => {
     const cls = labels.used.has(p) ? 'used' : labels.skip.has(p) ? 'skip' : onFirst.has(p) ? 'print' : 'free';
     const text = cls === 'print' ? `#${onFirst.get(p)}` : cls === 'used' ? 'used' : cls === 'skip' ? 'empty' : p;
     return `<button type="button" class="slot ${cls}" data-pos="${p}" title="Position ${p}">${text}</button>`;
   }).join('');
+  const usedBox = $('#labels-used');
+  if (document.activeElement !== usedBox) usedBox.value = rangesText([...labels.used]);
+
   const sheets = spots.length ? spots.at(-1).sheet + 1 : 0;
   const free = labelsFree().length;
-  $('#labels-summary').textContent = count
-    ? `${num(count)} label${count === 1 ? '' : 's'}: ${Math.min(count, free || SHEET)} on this sheet${sheets > 1 ? `, then ${num(sheets - 1)} new sheet${sheets === 2 ? '' : 's'}` : ''}. ${free} free position${free === 1 ? '' : 's'} on this sheet.`
-    : labels.mode === 'mark' && !labels.mark ? 'Pick an assembly.' : 'Nothing picked to print.';
+  const weight = pick.print.reduce((s, l) => s + (l.weight ?? 0), 0);
+  $('#labels-summary').innerHTML = count
+    ? `<b>${num(count)} label${count === 1 ? '' : 's'}</b>${new Set(pick.print.map((l) => l.mark)).size > 1 ? ` for ${num(new Set(pick.print.map((l) => l.mark)).size)} assemblies` : ''}: ${Math.min(count, free || SHEET)} on the sheet in the printer${sheets > 1 ? `, then ${num(sheets - 1)} new sheet${sheets === 2 ? '' : 's'}` : ''}. ${free} free position${free === 1 ? '' : 's'} now.${weight ? ` <span class="muted">${lbs(weight)} in all.</span>` : ''}`
+    : '<span class="muted">Nothing to print yet.</span>';
   const btn = $('[data-labels-print]');
   btn.disabled = !count;
   btn.textContent = count ? `Print ${num(count)} label${count === 1 ? '' : 's'}` : 'Print';
+  labelsPreview(pick, spots);
+}
+
+// The preview: one label of the pick drawn by the server exactly as it prints.
+async function labelsPreview(pick = labelsPick(), spots = labelsPlace(pick.print.length)) {
+  const frame = $('#labels-preview');
+  if (!frame) return;
+  const list = pick.print;
+  labels.preview = Math.max(0, Math.min(labels.preview, list.length - 1));
+  const l = list[labels.preview] ?? labels.all[0];
+  const info = $('#labels-preview-info');
+  document.querySelectorAll('[data-labels-step]').forEach((b) => { b.disabled = list.length < 2; });
+  if (!l) { info.textContent = 'No labels on this job.'; frame.removeAttribute('srcdoc'); return; }
+  const spot = list.length ? spots[labels.preview] : null;
+  info.innerHTML = spot
+    ? `Label <b>${num(labels.preview + 1)}</b> of ${num(list.length)} · ${spot.sheet ? `new sheet ${spot.sheet}, ` : ''}position ${spot.pos}`
+    : 'An example label (nothing picked yet)';
+  labels.previewCode = l.code;
+  document.querySelectorAll('.pick-table tr.on').forEach((tr) => tr.classList.remove('on'));
+  document.querySelector(`[data-labels-show="${CSS.escape(l.code)}"]`)?.closest('tr')?.classList.add('on');
+  if (frame.dataset.code === l.code) return;
+  frame.dataset.code = l.code;
+  try {
+    let html = labels.previews.get(l.code);
+    if (!html) {
+      html = await api(`/admin/jobs/${enc(labels.job)}/labels/preview?code=${enc(l.code)}`);
+      labels.previews.set(l.code, html);
+    }
+    if (frame.dataset.code === l.code) frame.srcdoc = html;
+  } catch (err) {
+    delete frame.dataset.code;
+    info.textContent = err.message;
+  }
 }
 
 function labelsAfterPrintHtml() {
   return `<div class="notice"><p>The sheet opened in a new tab. Print it at <b>100 %</b> (no fit to page, margins none).</p>
-    <p>Printed OK? Then the positions it used are marked used for next time.
-    <button class="btn primary" type="button" data-labels-printed>Yes, it printed</button>
+    <p>Printed OK? Then the positions it used are marked used for next time.</p>
+    <p><button class="btn primary" type="button" data-labels-printed>Yes, it printed</button>
     <button class="btn" type="button" data-labels-forget>No</button></p></div>`;
 }
 
 async function printLabels(btn) {
-  const count = labelsCount();
+  const pick = labelsPick();
+  const count = pick.print.length;
   if (!count) return;
-  const positions = labelsFree();
-  const body = { positions };
-  if (labels.mode === 'mark') {
-    const [mark, seq] = labels.mark.split('|');
-    if (labels.unticked.size) body.codes = labels.pieces.filter((p) => !labels.unticked.has(p.code)).map((p) => p.code);
-    else Object.assign(body, { mark, seq });
-  } else if (labels.mode === 'codes') body.codes = labelsCodeList();
+  const body = { positions: labelsFree() };
+  // The whole job untouched goes by job; any other pick by its codes.
+  if (pick.print.length !== labels.all.length) body.codes = pick.print.map((l) => l.code);
   const out = $('#labels-out');
   // Opened now, while the tap still counts, so the browser doesn't block it; filled in below.
   const tab = window.open('', '_blank');
@@ -2224,14 +2399,21 @@ async function saveLabelSheet(used) {
   labels.skip = new Set();
   labels.last = null;
   $('#labels-out').innerHTML = '';
-  labelsRefresh();
+  labelsRefresh({ list: false });
 }
 
 // Clicks, changes and typing on the Labels page. True when the event was one of its own.
 async function labelsClick(t) {
   if (currentPage !== 'labels') return false;
   const mode = t.closest('[data-labels-mode]');
-  if (mode) { labels.mode = mode.dataset.labelsMode; redrawReason = 'live'; draw(); return true; }
+  if (mode) {
+    labels.mode = mode.dataset.labelsMode;
+    labels.unticked = new Set();
+    labels.preview = 0;
+    redrawReason = 'live';
+    draw();
+    return true;
+  }
   const tap = t.closest('[data-labels-tap]');
   if (tap) {
     labels.tapMeans = tap.dataset.labelsTap;
@@ -2247,14 +2429,37 @@ async function labelsClick(t) {
     } else if (labels.skip.has(p)) labels.skip.delete(p);
     else if (labels.tapMeans === 'skip') labels.skip.add(p);
     else await saveLabelSheet([...labels.used, p]);
+    labelsRefresh({ list: false });
+    return true;
+  }
+  const add = t.closest('[data-labels-add]');
+  if (add) {
+    const box = $('#labels-asm');
+    const have = pickTokens(box.value).map((x) => x.toUpperCase());
+    if (!have.includes(add.dataset.labelsAdd.toUpperCase())) box.value = box.value.trim() ? `${box.value.trim().replace(/,$/, '')}, ${add.dataset.labelsAdd}` : add.dataset.labelsAdd;
+    labels.asmText = box.value;
     labelsRefresh();
+    return true;
+  }
+  const show = t.closest('[data-labels-show]');
+  if (show) {
+    const i = labelsPick().print.findIndex((l) => l.code === show.dataset.labelsShow);
+    if (i >= 0) { labels.preview = i; labelsPreview(); }
+    return true;
+  }
+  const stepBtn = t.closest('[data-labels-step]');
+  if (stepBtn) {
+    const n = labelsPick().print.length;
+    if (n) { labels.preview = (labels.preview + Number(stepBtn.dataset.labelsStep) + n) % n; labelsPreview(); }
     return true;
   }
   const tick = t.closest('[data-labels-tick]');
   if (tick) {
-    labels.unticked = tick.dataset.labelsTick === 'all' ? new Set() : new Set(labels.pieces.map((p) => p.code));
+    const base = labelsBase().list;
+    if (tick.dataset.labelsTick === 'all') base.forEach((l) => labels.unticked.delete(l.code));
+    else base.forEach((l) => labels.unticked.add(l.code));
     document.querySelectorAll('[data-labels-piece]').forEach((c) => { c.checked = !labels.unticked.has(c.dataset.labelsPiece); });
-    labelsRefresh();
+    labelsRefresh({ list: false });
     return true;
   }
   if (t.closest('[data-labels-print]')) { printLabels(t.closest('[data-labels-print]')); return true; }
@@ -2266,25 +2471,34 @@ async function labelsClick(t) {
 
 async function labelsChange(el) {
   if (el.id === 'labels-job') { location.hash = `#/labels?job=${enc(el.value)}`; return true; }
-  if (el.id === 'labels-mark') {
-    labels.mark = el.value;
-    labels.pieces = [];
-    labels.unticked = new Set();
-    redrawReason = 'live';
-    draw();
-    return true;
-  }
   if (el.matches('[data-labels-piece]')) {
     if (el.checked) labels.unticked.delete(el.dataset.labelsPiece); else labels.unticked.add(el.dataset.labelsPiece);
-    labelsRefresh();
+    labelsRefresh({ list: false });
+    return true;
+  }
+  if (el.id === 'labels-used') {
+    const r = pickBy(Array.from({ length: SHEET }, (_, i) => ({ p: i + 1 })), el.value.replace(/\bnone\b/gi, ''), 'p');
+    if (r.missed.length) { el.setCustomValidity(`Positions are 1 to ${SHEET}`); el.reportValidity(); return true; }
+    el.setCustomValidity('');
+    el.blur();
+    await saveLabelSheet(r.out.map((x) => x.p));
+    return true;
+  }
+  if (el.id === 'labels-start') {
+    const n = Math.round(Number(el.value));
+    if (!(n >= 1 && n <= SHEET)) return true;
+    el.value = '';
+    await saveLabelSheet(Array.from({ length: n - 1 }, (_, i) => i + 1));
     return true;
   }
   return false;
 }
 
 function labelsInput(el) {
-  if (el.id !== 'labels-codes') return false;
-  labels.codesText = el.value;
+  const field = { 'labels-asm': 'asmText', 'labels-seq': 'seqText', 'labels-pcs': 'pcsText', 'labels-codes': 'codesText' }[el.id];
+  if (!field) return false;
+  labels[field] = el.value;
+  labels.preview = 0;
   labelsRefresh();
   return true;
 }
