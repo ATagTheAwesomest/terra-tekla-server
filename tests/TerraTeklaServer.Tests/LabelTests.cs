@@ -105,6 +105,12 @@ public sealed class LabelTests : IDisposable
         Assert.Contains("406 lbs", html);
         Assert.Contains("JOB 26102", html);
         Assert.Equal(1, html.Split("class=\"sheet\"").Length - 1);
+
+        // The preview draws the same label, without a sheet around it.
+        var preview = Labels.Preview(new PieceLabel("C1<", "1001-B1", "2", 1, 3, "W12X26 & co", 405.5, "26102"));
+        Assert.Contains("class=\"val fit\"><span>C1&lt;</span>", preview);
+        Assert.Contains("QTY 1 of 3", preview);
+        Assert.DoesNotContain("class=\"sheet\"", preview);
     }
 
     [Fact]
@@ -140,6 +146,14 @@ public sealed class LabelTests : IDisposable
         Assert.Contains("NOPE", await typo.Content.ReadAsStringAsync());
         Assert.Equal(HttpStatusCode.BadRequest, (await admin.PostAsJsonAsync("/api/admin/jobs/26102/labels/sheet", new { positions = new[] { 31 } })).StatusCode);
         Assert.Equal(HttpStatusCode.NotFound, (await admin.PostAsJsonAsync("/api/admin/jobs/26102/labels/sheet", new { mark = "9999-X1" })).StatusCode);
+
+        // The preview of one label, or the job's first; a code not on the job is named.
+        var preview = await admin.GetAsync("/api/admin/jobs/26102/labels/preview?code=c0000003q1");
+        preview.EnsureSuccessStatusCode();
+        Assert.StartsWith("text/html", preview.Content.Headers.ContentType!.ToString());
+        Assert.Contains("C0000003Q1", await preview.Content.ReadAsStringAsync());
+        Assert.Contains("C0000001Q1", await admin.GetStringAsync("/api/admin/jobs/26102/labels/preview"));
+        Assert.Equal(HttpStatusCode.NotFound, (await admin.GetAsync("/api/admin/jobs/26102/labels/preview?code=NOPE")).StatusCode);
 
         // The sheet in the printer: remembered, and a full one starts over.
         Assert.Empty((await admin.GetFromJsonAsync<JsonObject>("/api/admin/labels/sheet-state"))!["used"]!.AsArray());

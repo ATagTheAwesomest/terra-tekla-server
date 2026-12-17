@@ -39,6 +39,15 @@ public static class LabelsApi
         admin.MapGet("/jobs/{job}/labels", (string job, string? mark, string? seq) =>
             Results.Json(Labels.For(job, store.Codes(job), store.Bom(job), mark, seq).Select(View), Json.Options));
 
+        // One label drawn as it prints, for the tab's preview: the given code, or the job's first.
+        admin.MapGet("/jobs/{job}/labels/preview", (string job, string? code) =>
+        {
+            var all = Labels.For(job, store.Codes(job), store.Bom(job), only: string.IsNullOrWhiteSpace(code) ? null : [code]);
+            return all.Count == 0
+                ? Results.Problem(string.IsNullOrWhiteSpace(code) ? $"Job {job} has no piece codes." : $"Not on job {job}'s code list: {code}.", statusCode: 404)
+                : Results.Content(Labels.Preview(all[0]), "text/html; charset=utf-8");
+        });
+
         // The printable page. Codes not on the job's list are refused by name, so a typo shows.
         admin.MapPost("/jobs/{job}/labels/sheet", (string job, LabelRequest body) =>
         {
