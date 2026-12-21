@@ -4,7 +4,29 @@ The admin board's **Labels** tab prints a label for each piece code (barcode) of
 **Avery 5160** sheets: 30 labels to a letter sheet, 3 across and 10 down, each 2-5/8 in x 1 in.
 The server makes the labels itself from what it has on file, so PowerFab isn't needed.
 
-## What a label says
+## Two label styles
+
+**Label style** at the top of the tab switches between them (the tab remembers the choice):
+
+- **Barcode per piece**: a Code 128 barcode of the piece's own code (below).
+- **QR assembly number**: a QR code of just the assembly number (mark), with the piece's details
+  beside it. A job with no piece codes can still print these: its pieces come from the job's BOM
+  (Asm Qty of each mark and sequence, a revision's quantity winning), so only this style is
+  offered for it.
+
+```
+ ▛▀▜ ▖▛▀▜ │ 55318500
+ ▌▚▐▝▘▌▚▐ │ SEQ 5531      PC 1 of 88
+ ▙▄▟▗▚▙▄▟ │ CLIP ANGLE L4X4X3/8
+ ▗▘▚▖▝▚▖▘ │ L 0'-9             1 lbs
+ ▙▄▟ ▚▘▞▖ │ JOB TESTTEST
+```
+
+![QR labels](img/labels-qr-sheet.png)
+
+The length (L) comes from the BOM's Asm Length; it is left off when the job has no BOM.
+
+## What a barcode label says
 
 ```
  ||| |||| || ||| | |||| ||  ← Code 128 barcode of the piece code
@@ -39,7 +61,12 @@ The tab has three steps; on a wide screen step 3 stays on the right while you wo
      `to`) for a range, `*` and `?` as wildcards. A range works when both ends differ in only one
      run of digits (`B1-B12`, `10121601-10121610`); a mark with a dash in it (`1001-C1`) still
      matches itself. Or open **Or tap them** and tap assemblies to add them.
-   - **Barcodes**: scan, paste or type codes to replace torn or lost labels; ranges work the same
+   - **Quantities**: paste or type assemblies with how many of each, one a line:
+     `10121601 4`, `10121601 x 4`, or two columns pasted from a spreadsheet. It prints the first 4
+     pieces (1 to 4 of N). A mark on its own is 1, and the same mark again takes the next pieces,
+     so pasting a mark 4 times prints its pieces 1 to 4. Only sequences narrows it first. Asking
+     for more than there are prints all of them and says so. Ticks still work afterwards.
+   - **Barcodes** (jobs with piece codes): scan, paste or type codes to replace torn or lost labels; ranges work the same
      way (`C9227630Q1-C9227640Q1` = every code on the job in between).
    - **Only sequences** / **Only pieces (QTY n of N)** narrow Whole job and Assemblies, with the
      same syntax (`1012, 1015-1018`; `1-3, 7`).
@@ -62,8 +89,9 @@ The tab has three steps; on a wide screen step 3 stays on the right while you wo
 
 | Method | Path | What |
 | --- | --- | --- |
-| GET | `/api/admin/jobs/{job}/labels/marks` | `{ job, marks: [{ mark, sequence, count }], total, missingWeight, missingDescription }` |
-| GET | `/api/admin/jobs/{job}/labels?mark=&seq=` | The labels of a pick (no mark = the whole job, in print order): `[{ code, mark, sequence, index, of, description, weight }]` |
-| GET | `/api/admin/jobs/{job}/labels/preview?code=` | One label as it prints (HTML, scaled to its frame): that code, or the job's first. 404 names a code not on the job. |
-| POST | `/api/admin/jobs/{job}/labels/sheet` | `{ mark?, seq?, codes?, positions? }` → the printable page (HTML). `codes` = only these; `positions` = free positions (1-30) on the first sheet, in order. 400 names codes not on the job's list. |
+| GET | `/api/admin/labels/jobs` | `[{ job, codes, bom }]`: jobs with piece codes or a BOM. |
+| GET | `/api/admin/jobs/{job}/labels/marks` | `{ job, marks: [{ mark, sequence, count }], total, codes, missingWeight, missingDescription }` (`codes` 0 = pieces from the BOM) |
+| GET | `/api/admin/jobs/{job}/labels?mark=&seq=` | The labels of a pick (no mark = the whole job, in print order): `[{ key, code, mark, sequence, index, of, description, weight, length }]`. `key` = the code, or `mark#sequence#n` for a BOM piece. |
+| GET | `/api/admin/jobs/{job}/labels/preview?code=&style=` | One label as it prints (HTML, scaled to its frame): that key, or the job's first. `style` = `barcode` (default) or `qr`. 404 names a key not on the job. |
+| POST | `/api/admin/jobs/{job}/labels/sheet` | `{ mark?, seq?, codes?, positions?, style? }` → the printable page (HTML). `codes` = only these keys; `positions` = free positions (1-30) on the first sheet, in order. 400 names keys not on the job, or barcode style for a job without codes. |
 | GET / PUT | `/api/admin/labels/sheet-state` | `{ used: [1-30] }`: the positions used on the sheet in the printer. |

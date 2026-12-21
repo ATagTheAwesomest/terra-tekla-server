@@ -114,6 +114,39 @@ public sealed class LabelTests : IDisposable
     }
 
     [Fact]
+    public void Qr_label_shows_the_assembly_number_and_a_job_without_codes_takes_pieces_from_the_bom()
+    {
+        var qr = Labels.QrSvg("10121601");
+        Assert.StartsWith("<svg class=\"qr\" viewBox=\"0 0 25 25\"", qr); // version 1 (21 modules) + 2 quiet each side
+        Assert.Contains("aria-label=\"10121601\"", qr);
+        Assert.Contains("M2 2h7v1h-7z", qr); // the top-left finder pattern's top edge
+
+        var bom = new List<BomRow>
+        {
+            new("10121601", "TL1", "1012", null, null, null, null, null, "BEAM W12X26", 2, "20'-3 1/2\"", 405.5, false),
+            new("10121601", "TLR2", "1012", null, null, null, null, null, "BEAM W12X26", 3, "20'-3 1/2\"", 405.5, false), // revision: 3 now
+            new("10121602", "TL1", "1013", null, null, null, null, null, "PLATE", 1, null, 12, false),
+            new("10121603", "TL1", "1013", null, null, null, null, null, "NO QTY", null, null, 1, false),
+        };
+        var all = Labels.For("26102", [], bom);
+        Assert.Equal(["10121601#1012#1", "10121601#1012#2", "10121601#1012#3", "10121602#1013#1"], all.Select(l => l.Key));
+        Assert.All(all, l => Assert.Equal("", l.Code));
+        Assert.Equal("20'-3 1/2\"", all[0].Length);
+        Assert.Equal((2, 3), (all[1].Index, all[1].Of));
+        Assert.Equal(["10121601#1012#3"], Labels.For("26102", [], bom, only: ["10121601#1012#3"]).Select(l => l.Key));
+
+        var html = Labels.Sheet("26102", all, null, "Labels", LabelStyle.Qr);
+        Assert.Contains("class=\"lab qrl\"", html);
+        Assert.Contains("aria-label=\"10121601\"", html);
+        Assert.Contains("PC 3 of 3", html);
+        Assert.Contains("L 20&#39;-3 1/2&quot;", html);
+        Assert.Contains("SEQ 1012", html);
+        Assert.DoesNotContain("class=\"bars\"", html);
+        // The barcode style is unchanged.
+        Assert.Contains("class=\"lab bcl\"", Labels.Sheet("26102", [new PieceLabel("C1", "1001-B1", "2", 1, 3, "W12X26", 405.5, "26102")], null, "Labels"));
+    }
+
+    [Fact]
     public async Task Prints_a_pick_and_remembers_the_part_used_sheet()
     {
         var admin = await Admin();
@@ -139,7 +172,7 @@ public sealed class LabelTests : IDisposable
         Assert.Contains("QTY 2 of 2", html);
 
         var chosen = await admin.PostAsJsonAsync("/api/admin/jobs/26102/labels/sheet", new { codes = new[] { "c0000003q1", "C0000003Q1" } });
-        Assert.Equal(1, (await chosen.Content.ReadAsStringAsync()).Split("class=\"lab\"").Length - 1);
+        Assert.Equal(1, (await chosen.Content.ReadAsStringAsync()).Split("class=\"lab bcl\"").Length - 1);
 
         var typo = await admin.PostAsJsonAsync("/api/admin/jobs/26102/labels/sheet", new { codes = new[] { "C0000003Q1", "NOPE" } });
         Assert.Equal(HttpStatusCode.BadRequest, typo.StatusCode);
@@ -154,6 +187,17 @@ public sealed class LabelTests : IDisposable
         Assert.Contains("C0000003Q1", await preview.Content.ReadAsStringAsync());
         Assert.Contains("C0000001Q1", await admin.GetStringAsync("/api/admin/jobs/26102/labels/preview"));
         Assert.Equal(HttpStatusCode.NotFound, (await admin.GetAsync("/api/admin/jobs/26102/labels/preview?code=NOPE")).StatusCode);
+
+        // The QR style: the same pick, the assembly number in a QR code.
+        var qrSheet = await admin.PostAsJsonAsync("/api/admin/jobs/26102/labels/sheet", new { mark = "1001-B1", seq = "2", style = "qr" });
+        var qrHtml = await qrSheet.Content.ReadAsStringAsync();
+        Assert.Contains("aria-label=\"1001-B1\"", qrHtml);
+        Assert.Contains("PC 2 of 2", qrHtml);
+        Assert.Contains("class=\"qr\"", await admin.GetStringAsync("/api/admin/jobs/26102/labels/preview?code=C0000001Q1&style=qr"));
+
+        // The jobs that can print labels (piece codes or a BOM).
+        var jobs = await admin.GetFromJsonAsync<JsonArray>("/api/admin/labels/jobs");
+        Assert.Contains("26102", jobs!.Select(j => (string)j!["job"]!));
 
         // The sheet in the printer: remembered, and a full one starts over.
         Assert.Empty((await admin.GetFromJsonAsync<JsonObject>("/api/admin/labels/sheet-state"))!["used"]!.AsArray());

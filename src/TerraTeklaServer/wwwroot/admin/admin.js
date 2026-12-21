@@ -2042,21 +2042,23 @@ function historyCsv() {
 
 const labels = {
   job: '',
-  mode: 'all', // all | asm | codes
+  mode: 'all', // all | asm | qty | codes
+  style: localStorage.getItem('terra.labels.style') === 'qr' ? 'qr' : 'barcode', // barcode (piece code) | qr (assembly number)
   asmText: '', // assemblies typed: "10121601-10121610, 10121615, 1012*"
+  qtyText: '', // assemblies with how many of each: "10121601 4" a line, or the same mark pasted 4 times
   seqText: '', // only these sequences (all, asm)
   pcsText: '', // only these pieces, "n of N" (all, asm)
   codesText: '', // barcodes scanned, pasted or typed as ranges
   all: [], // every label of the job, in print order (from /jobs/{job}/labels)
-  unticked: new Set(), // codes in the pick not to print
+  unticked: new Set(), // keys (code, or mark#seq#n) of pieces in the pick not to print
   used: new Set(), // positions 1-30 already used on the sheet in the printer (kept on the server)
   skip: new Set(), // free positions to leave empty this time only
   tapMeans: 'used', // what a tap on a free position does: used | skip
   last: null, // the last print: { used: [...] } to save once it printed OK
   info: null, // /labels/marks of the job
   preview: 0, // which label of the pick the preview shows
-  previewCode: '', // the code of the label the preview shows
-  previews: new Map(), // code -> preview page (HTML), this job only
+  previewCode: '', // the key of the label the preview shows
+  previews: new Map(), // style + key -> preview page (HTML), this job only
 };
 
 const SHEET = 30;
@@ -2130,6 +2132,49 @@ function rangesText(nums) {
   return parts.join(', ');
 }
 
+// "Quantities": one assembly per line with how many: "10121601 4", "10121601 x 4", "10121601<tab>4"
+// (pasted from a spreadsheet), or a bare mark = 1. The same mark again takes the next pieces, so
+// pasting it 4 times = its first 4. Lines can also be split with ";", and bare marks with commas.
+// Returns [{ mark, count }] in the order typed, and the lines that couldn't be read.
+function qtyLines(text) {
+  const items = [];
+  for (const raw of text.split(/[\n;]+/)) {
+    const toks = raw.trim().split(/[\s,]+/).filter(Boolean).filter((t) => !/^[x×*]$/i.test(t));
+    if (!toks.length) continue;
+    const n = toks.length === 2 ? toks[1].match(/^[x×*]?(\d{1,4})(?:pcs?|ea)?$/i) : null;
+    if (n && Number(n[1]) > 0) items.push({ mark: toks[0], count: Number(n[1]) });
+    else toks.forEach((mark) => items.push({ mark, count: 1 }));
+  }
+  return { items };
+}
+
+// The pieces "Quantities" asks for: per line, the next `count` pieces of the mark not taken yet
+// (by sequence, then piece number), from `list` (already narrowed by Only sequences).
+function pickQty(list, text) {
+  const byMark = new Map();
+  for (const l of list) {
+    const k = l.mark.toUpperCase();
+    if (!byMark.has(k)) byMark.set(k, []);
+    byMark.get(k).push(l);
+  }
+  const clean = (m) => m.toUpperCase().replace(/-+$/, '');
+  const taken = new Map();
+  const out = [];
+  const missing = [];
+  const short = new Map();
+  for (const { mark, count } of qtyLines(text).items) {
+    const k = clean(mark);
+    const pieces = byMark.get(k);
+    if (!pieces) { missing.push(mark); continue; }
+    const from = taken.get(k) ?? 0;
+    const got = pieces.slice(from, from + count);
+    out.push(...got);
+    taken.set(k, from + got.length);
+    if (got.length < count) short.set(pieces[0].mark, pieces.length);
+  }
+  return { out, missing, short: [...short].map(([m, n]) => `${m} (has ${n})`) };
+}
+
 // The pick before ticks: { list, missed: { what, items }[], hint }.
 function labelsBase() {
   const missed = [];
@@ -2141,6 +2186,19 @@ function labelsBase() {
     const r = pickBy(labels.all, labels.asmText, 'mark');
     list = r.out;
     if (r.missed.length) missed.push({ what: 'No assembly', items: r.missed });
+  } else if (labels.mode === 'qty') {
+    if (!qtyLines(labels.qtyText).items.length) hint = 'Paste or type the assemblies, each with how many: 10121601 4.';
+    let from = labels.all;
+    if (pickTokens(labels.seqText).length) {
+      const r = pickBy(from, labels.seqText, 'sequence');
+      from = r.out;
+      if (r.missed.length) missed.push({ what: 'No sequence', items: r.missed });
+    }
+    const r = pickQty(from, labels.qtyText);
+    list = r.out;
+    if (r.missing.length) missed.push({ what: 'No assembly', items: r.missing });
+    if (r.short.length) hint = `Asked for more than there are of ${r.short.join(', ')}: printing all of ${r.short.length === 1 ? 'it' : 'them'}.`;
+    return { list, missed, hint };
   } else {
     if (!pickTokens(labels.codesText).length) hint = 'Scan, paste or type the barcodes to print.';
     const r = pickBy(labels.all, labels.codesText, 'code');
@@ -2161,7 +2219,12 @@ function labelsBase() {
 // What prints: the pick without the unticked pieces. Nothing while a typed item matched nothing.
 function labelsPick() {
   const base = labelsBase();
-  return { ...base, print: base.missed.length ? [] : base.list.filter((l) => !labels.unticked.has(l.code)) };
+  return { ...base, print: base.missed.length ? [] : base.list.filter((l) => !labels.unticked.has(l.key)) };
+}
+
+// The style that prints: a job without piece codes can only print QR labels (assembly number).
+function labelsStyle() {
+  return labels.info && !labels.info.codes ? 'qr' : labels.style;
 }
 
 // The free positions to fill on the sheet in the printer, in order (same rule as Labels.Place).
@@ -2183,15 +2246,15 @@ function labelsPlace(count) {
 }
 
 async function pageLabels(query) {
-  const jobs = await api('/admin/codes');
-  const withCodes = jobs.filter((j) => j.codes > 0).map((j) => j.job);
+  const jobs = await api('/admin/labels/jobs');
+  const withCodes = jobs.map((j) => j.job);
   const job = query.get('job') || labels.job || withCodes[0] || '';
   if (job !== labels.job) {
     Object.assign(labels, { job, unticked: new Set(), last: null, preview: 0, previewCode: '', previews: new Map() });
   }
   if (!job) {
     return `<section class="panel"><h1>Labels</h1>
-      <p class="muted">No job has piece codes yet. Add them on a job’s page (Piece codes), then come back here.</p></section>`;
+      <p class="muted">No job has piece codes or a BOM yet. Add them on a job’s page (Piece codes, or the BOM slot for QR labels), then come back here.</p></section>`;
   }
   const [info, state, all] = await Promise.all([
     api(`/admin/jobs/${enc(job)}/labels/marks`), api('/admin/labels/sheet-state'), api(`/admin/jobs/${enc(job)}/labels`)]);
@@ -2199,6 +2262,9 @@ async function pageLabels(query) {
   labels.all = all;
   labels.used = new Set(state.used);
   labels.used.forEach((p) => labels.skip.delete(p));
+  if (!info.codes && labels.mode === 'codes') labels.mode = 'all';
+  const style = labelsStyle();
+  const styleBtn = (st, text) => `<button type="button" class="seg${style === st ? ' on' : ''}" data-labels-style="${st}" aria-pressed="${style === st}"${st === 'barcode' && !info.codes ? ' disabled title="This job has no piece codes"' : ''}>${text}</button>`;
   const jobOptions = (withCodes.includes(job) ? withCodes : [job, ...withCodes])
     .map((j) => `<option value="${esc(j)}"${j === job ? ' selected' : ''}>${esc(j)}</option>`).join('');
   const modeBtn = (m, text) => `<button type="button" class="seg${labels.mode === m ? ' on' : ''}" data-labels-mode="${m}" aria-pressed="${labels.mode === m}">${text}</button>`;
@@ -2207,13 +2273,14 @@ async function pageLabels(query) {
       <div class="labels-head">
         <h1>Labels</h1>
         <label class="labels-job">Job <select id="labels-job">${jobOptions}</select></label>
-        <span class="muted">${num(info.total)} piece code${info.total === 1 ? '' : 's'}, ${num(info.marks.length)} assembl${info.marks.length === 1 ? 'y' : 'ies'} · Avery 5160 (30 to a sheet)</span>
+        <span class="muted">${info.codes ? `${num(info.total)} piece code${info.total === 1 ? '' : 's'}` : `${num(info.total)} piece${info.total === 1 ? '' : 's'} from the BOM (no piece codes)`}, ${num(info.marks.length)} assembl${info.marks.length === 1 ? 'y' : 'ies'} · Avery 5160 (30 to a sheet)</span>
       </div>
+      <div class="segs" role="group" aria-label="Label style"><span class="muted">Label style</span>${styleBtn('barcode', 'Barcode per piece')}${styleBtn('qr', 'QR assembly number')}</div>
       ${missing.length ? `<p class="warn-text">${esc(missing.join(', '))}: import the code list again with Description and Weight columns, or upload the job’s BOM.</p>` : ''}
       <div class="labels-grid">
         <div class="labels-main">
           <h2><span class="step">1</span> What to print</h2>
-          <div class="segs" role="group" aria-label="What to print">${modeBtn('all', 'Whole job')}${modeBtn('asm', 'Assemblies')}${modeBtn('codes', 'Barcodes')}</div>
+          <div class="segs" role="group" aria-label="What to print">${modeBtn('all', 'Whole job')}${modeBtn('asm', 'Assemblies')}${modeBtn('qty', 'Quantities')}${info.codes ? modeBtn('codes', 'Barcodes') : ''}</div>
           ${labelsPickHtml()}
           <div id="labels-pick-note"></div>
           <div id="labels-pick-list"></div>
@@ -2258,7 +2325,14 @@ function labelsPickHtml() {
         <input id="labels-pcs" type="text" inputmode="numeric" autocomplete="off" spellcheck="false" placeholder="all, e.g. 1-3, 7" value="${esc(labels.pcsText)}"></div>
     </div>`;
   const how = '<p class="hint">Commas between, a dash for a range, <code>*</code> for anything: <code>10121601-10121610, 10121615, 1012*</code></p>';
-  if (labels.mode === 'all') return `<p>Every piece code of the job, by assembly and sequence.</p>${filters}`;
+  if (labels.mode === 'all') return `<p>Every piece of the job, by assembly and sequence.</p>${filters}`;
+  if (labels.mode === 'qty') {
+    return `<div class="field"><label for="labels-qty">Assemblies and how many of each (paste or type, one a line)</label>
+      <textarea id="labels-qty" rows="6" spellcheck="false" autocomplete="off" placeholder="10121601 4&#10;10121602 x 2&#10;10121615">${esc(labels.qtyText)}</textarea></div>
+      <p class="hint"><code>10121601 4</code> prints its first 4 pieces (1 to 4 of N). A mark on its own is 1, and the same mark again takes the next ones, so pasting it 4 times prints 1 to 4. Two columns pasted from a spreadsheet work too.</p>
+      <div class="pick-fields"><div class="field"><label for="labels-seq">Only sequences</label>
+        <input id="labels-seq" type="text" autocomplete="off" spellcheck="false" placeholder="all, e.g. 1012, 1015-1018" value="${esc(labels.seqText)}"></div></div>`;
+  }
   if (labels.mode === 'codes') {
     return `<div class="field"><label for="labels-codes">Barcodes to print (scan, paste or type; ranges work too)</label>
       <textarea id="labels-codes" rows="5" spellcheck="false" autocomplete="off" placeholder="C9227621Q1&#10;C9227630Q1-C9227640Q1">${esc(labels.codesText)}</textarea></div>
@@ -2278,13 +2352,13 @@ function labelsPickHtml() {
 function labelsListHtml(base) {
   if (!base.list.length) return '';
   const shown = base.list.slice(0, PICK_ROWS);
-  const rows = shown.map((p) => `<tr${p.code === labels.previewCode ? ' class="on"' : ''}>
-      <td><label class="check"><input type="checkbox" data-labels-piece="${esc(p.code)}"${labels.unticked.has(p.code) ? '' : ' checked'}> <code>${esc(p.code)}</code></label></td>
+  const rows = shown.map((p) => `<tr${p.key === labels.previewCode ? ' class="on"' : ''}>
+      <td><label class="check"><input type="checkbox" data-labels-piece="${esc(p.key)}"${labels.unticked.has(p.key) ? '' : ' checked'}> <code>${esc(p.code || '—')}</code></label></td>
       <td><b>${esc(p.mark)}</b></td><td>${esc(p.sequence || '—')}</td>
       <td class="num">${p.index} of ${p.of}</td>
       <td class="wrap">${esc(p.description ?? '')}</td>
       <td class="num">${p.weight == null ? '' : lbs(p.weight)}</td>
-      <td><button class="btn btn-small" type="button" data-labels-show="${esc(p.code)}">Preview</button></td></tr>`).join('');
+      <td><button class="btn btn-small" type="button" data-labels-show="${esc(p.key)}">Preview</button></td></tr>`).join('');
   return `<p class="codes-actions"><button class="btn btn-small" type="button" data-labels-tick="all">Tick all</button> <button class="btn btn-small" type="button" data-labels-tick="none">Tick none</button>
       <span class="muted">${num(base.list.length)} piece${base.list.length === 1 ? '' : 's'} in the pick${base.list.length > PICK_ROWS ? `, the first ${num(PICK_ROWS)} listed` : ''}</span></p>
     <div class="table-wrap pick-table"><table class="small"><thead><tr><th>Barcode</th><th>Assembly</th><th>Seq</th><th>Qty</th><th>Description</th><th>Weight</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>`;
@@ -2337,18 +2411,19 @@ async function labelsPreview(pick = labelsPick(), spots = labelsPlace(pick.print
   info.innerHTML = spot
     ? `Label <b>${num(labels.preview + 1)}</b> of ${num(list.length)} · ${spot.sheet ? `new sheet ${spot.sheet}, ` : ''}position ${spot.pos}`
     : 'An example label (nothing picked yet)';
-  labels.previewCode = l.code;
+  labels.previewCode = l.key;
   document.querySelectorAll('.pick-table tr.on').forEach((tr) => tr.classList.remove('on'));
-  document.querySelector(`[data-labels-show="${CSS.escape(l.code)}"]`)?.closest('tr')?.classList.add('on');
-  if (frame.dataset.code === l.code) return;
-  frame.dataset.code = l.code;
+  document.querySelector(`[data-labels-show="${CSS.escape(l.key)}"]`)?.closest('tr')?.classList.add('on');
+  const want = `${labelsStyle()} ${l.key}`;
+  if (frame.dataset.code === want) return;
+  frame.dataset.code = want;
   try {
-    let html = labels.previews.get(l.code);
+    let html = labels.previews.get(want);
     if (!html) {
-      html = await api(`/admin/jobs/${enc(labels.job)}/labels/preview?code=${enc(l.code)}`);
-      labels.previews.set(l.code, html);
+      html = await api(`/admin/jobs/${enc(labels.job)}/labels/preview?code=${enc(l.key)}&style=${labelsStyle()}`);
+      labels.previews.set(want, html);
     }
-    if (frame.dataset.code === l.code) frame.srcdoc = html;
+    if (frame.dataset.code === want) frame.srcdoc = html;
   } catch (err) {
     delete frame.dataset.code;
     info.textContent = err.message;
@@ -2366,9 +2441,9 @@ async function printLabels(btn) {
   const pick = labelsPick();
   const count = pick.print.length;
   if (!count) return;
-  const body = { positions: labelsFree() };
-  // The whole job untouched goes by job; any other pick by its codes.
-  if (pick.print.length !== labels.all.length) body.codes = pick.print.map((l) => l.code);
+  const body = { positions: labelsFree(), style: labelsStyle() };
+  // The whole job untouched goes by job; any other pick by its pieces' keys.
+  if (pick.print.length !== labels.all.length) body.codes = pick.print.map((l) => l.key);
   const out = $('#labels-out');
   // Opened now, while the tap still counts, so the browser doesn't block it; filled in below.
   const tab = window.open('', '_blank');
@@ -2414,6 +2489,14 @@ async function labelsClick(t) {
     draw();
     return true;
   }
+  const styleBtn = t.closest('[data-labels-style]');
+  if (styleBtn && !styleBtn.disabled) {
+    labels.style = styleBtn.dataset.labelsStyle;
+    localStorage.setItem('terra.labels.style', labels.style);
+    document.querySelectorAll('[data-labels-style]').forEach((b) => { b.classList.toggle('on', b === styleBtn); b.setAttribute('aria-pressed', b === styleBtn); });
+    labelsPreview();
+    return true;
+  }
   const tap = t.closest('[data-labels-tap]');
   if (tap) {
     labels.tapMeans = tap.dataset.labelsTap;
@@ -2443,7 +2526,7 @@ async function labelsClick(t) {
   }
   const show = t.closest('[data-labels-show]');
   if (show) {
-    const i = labelsPick().print.findIndex((l) => l.code === show.dataset.labelsShow);
+    const i = labelsPick().print.findIndex((l) => l.key === show.dataset.labelsShow);
     if (i >= 0) { labels.preview = i; labelsPreview(); }
     return true;
   }
@@ -2456,8 +2539,8 @@ async function labelsClick(t) {
   const tick = t.closest('[data-labels-tick]');
   if (tick) {
     const base = labelsBase().list;
-    if (tick.dataset.labelsTick === 'all') base.forEach((l) => labels.unticked.delete(l.code));
-    else base.forEach((l) => labels.unticked.add(l.code));
+    if (tick.dataset.labelsTick === 'all') base.forEach((l) => labels.unticked.delete(l.key));
+    else base.forEach((l) => labels.unticked.add(l.key));
     document.querySelectorAll('[data-labels-piece]').forEach((c) => { c.checked = !labels.unticked.has(c.dataset.labelsPiece); });
     labelsRefresh({ list: false });
     return true;
@@ -2495,7 +2578,7 @@ async function labelsChange(el) {
 }
 
 function labelsInput(el) {
-  const field = { 'labels-asm': 'asmText', 'labels-seq': 'seqText', 'labels-pcs': 'pcsText', 'labels-codes': 'codesText' }[el.id];
+  const field = { 'labels-asm': 'asmText', 'labels-seq': 'seqText', 'labels-pcs': 'pcsText', 'labels-codes': 'codesText', 'labels-qty': 'qtyText' }[el.id];
   if (!field) return false;
   labels[field] = el.value;
   labels.preview = 0;
