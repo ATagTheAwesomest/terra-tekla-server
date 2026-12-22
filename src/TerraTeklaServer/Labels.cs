@@ -1,17 +1,31 @@
 using System.Globalization;
 using System.Net;
 using System.Text;
+using QRCoder;
 
 namespace TerraTeklaServer;
 
 // Piece labels on the Avery 5160 sheet (3 x 10, 2-5/8 in x 1 in), made by the server so the admin
-// board's Labels tab can print them without PowerFab. Each label: a Code 128 barcode of the piece's
-// code at the top with the value under it, then the mark and sequence, the description, and
-// "Qty n of N", the weight and the job. The sheet is positioned in inches, so it prints at 100 %
-// on the label stock. See docs/LABELS.md.
+// board's Labels tab can print them without PowerFab. Two styles (LabelStyle):
+// - Barcode: a Code 128 barcode of the piece's own code at the top with the value under it, then the
+//   mark and sequence, the description, and "Qty n of N", the weight and the job.
+// - QR: a QR code of the assembly number (mark) on the left, the mark, sequence, piece n of N,
+//   description, length, weight and job on the right. Needs no piece codes: a job without them
+//   takes its pieces from the BOM (Asm Qty of each mark and sequence).
+// The sheet is positioned in inches, so it prints at 100 % on the label stock. See docs/LABELS.md.
 
-/// <summary>What one label prints. <c>Index</c> of <c>Of</c>: this piece among the pieces of its mark and sequence.</summary>
-public sealed record PieceLabel(string Code, string Mark, string Sequence, int Index, int Of, string? Description, double? Weight, string Job);
+/// <summary>Which label to print: the piece's own code as a Code 128 barcode, or the assembly number as a QR code.</summary>
+public enum LabelStyle { Barcode, Qr }
+
+/// <summary>
+/// What one label prints. <c>Index</c> of <c>Of</c>: this piece among the pieces of its mark and sequence.
+/// <c>Code</c> is "" for a piece that has no code of its own (taken from the BOM).
+/// </summary>
+public sealed record PieceLabel(string Code, string Mark, string Sequence, int Index, int Of, string? Description, double? Weight, string Job, string? Length = null)
+{
+    /// <summary>Names this piece in a pick: its code, or "mark#sequence#n" for a piece without one.</summary>
+    public string Key => Code != "" ? Code : $"{Mark}#{Sequence}#{Index}";
+}
 
 public static class Labels
 {
@@ -35,7 +49,11 @@ public static class Labels
         var wanted = only is null ? null : new HashSet<string>(only.Select(c => c.Trim()), StringComparer.OrdinalIgnoreCase);
         var byMark = (bom ?? []).GroupBy(r => CodeList.CleanMark(r.Mark), StringComparer.OrdinalIgnoreCase)
             .ToDictionary(g => g.Key, g => g.ToList(), StringComparer.OrdinalIgnoreCase);
-        var groups = codes
+        var list = codes as IReadOnlyCollection<PieceCode> ?? codes.ToList();
+        // No piece codes: one piece per Asm Qty of each mark and sequence in the BOM, without codes.
+        if (list.Count == 0)
+            list = FromBom(bom ?? []);
+        var groups = list
             .GroupBy(c => (Mark: CodeList.CleanMark(c.Mark), Seq: c.Sequence?.Trim() ?? ""))
             .OrderBy(g => g.Key.Mark, NumericOrder.Instance)
             .ThenBy(g => g.Key.Seq, NumericOrder.Instance);
@@ -51,13 +69,35 @@ public static class Labels
             for (var i = 0; i < members.Count; i++)
             {
                 var c = members[i];
-                if (wanted is not null && !wanted.Contains(c.Code)) continue;
-                labels.Add(new PieceLabel(c.Code, g.Key.Mark, g.Key.Seq, i + 1, members.Count,
-                    c.Description ?? fromBom?.Description, c.Weight ?? fromBom?.Weight, job));
+                var label = new PieceLabel(c.Code, g.Key.Mark, g.Key.Seq, i + 1, members.Count,
+                    c.Description ?? fromBom?.Description, c.Weight ?? fromBom?.Weight, job, Blank(fromBom?.Length));
+                if (wanted is not null && !wanted.Contains(label.Key)) continue;
+                labels.Add(label);
             }
         }
         return labels;
     }
+
+    /// <summary>
+    /// The pieces a BOM lists, as codeless entries: Asm Qty of each mark and sequence (the last row
+    /// that gives one, so a revision's quantity wins). At most 10,000 pieces to one mark and sequence.
+    /// </summary>
+    static List<PieceCode> FromBom(IReadOnlyList<BomRow> bom)
+    {
+        var qty = new Dictionary<(string, string), (BomRow Row, int Qty)>();
+        foreach (var r in bom)
+        {
+            if (r.Qty is not > 0 || CodeList.CleanMark(r.Mark) == "") continue;
+            qty[(CodeList.CleanMark(r.Mark).ToUpperInvariant(), r.Sequence?.Trim() ?? "")] = (r, Math.Min(r.Qty.Value, 10_000));
+        }
+        var pieces = new List<PieceCode>();
+        foreach (var (row, n) in qty.Values)
+            for (var i = 0; i < n; i++)
+                pieces.Add(new PieceCode(0, "", CodeList.CleanMark(row.Mark), row.Sequence?.Trim(), "bom", "", null));
+        return pieces;
+    }
+
+    static string? Blank(string? s) => string.IsNullOrWhiteSpace(s) ? null : s.Trim();
 
     /// <summary>The module widths of a Code 128 (set B) symbol for <paramref name="text"/>, bars first.</summary>
     public static List<int> Modules(string text)
@@ -92,6 +132,34 @@ public static class Labels
     }
 
     /// <summary>
+    /// An inline SVG of a QR code of <paramref name="text"/> (error correction M, so a scuffed label
+    /// still reads), with a 2-module quiet zone; the label's own margin adds to it.
+    /// </summary>
+    public static string QrSvg(string text)
+    {
+        using var data = new QRCodeGenerator().CreateQrCode(text, QRCodeGenerator.ECCLevel.M);
+        // QRCoder's matrix has a 4-module quiet zone on each side; draw 2.
+        const int border = 4, quiet = 2;
+        var size = data.ModuleMatrix.Count - 2 * border;
+        var sb = new StringBuilder();
+        sb.Append($"<svg class=\"qr\" viewBox=\"0 0 {size + 2 * quiet} {size + 2 * quiet}\" shape-rendering=\"crispEdges\" role=\"img\" aria-label=\"{Esc(text)}\"><path d=\"");
+        for (var y = 0; y < size; y++)
+        {
+            var row = data.ModuleMatrix[y + border];
+            for (var x = 0; x < size; x++)
+            {
+                if (!row[x + border]) continue;
+                var run = 1;
+                while (x + run < size && row[x + run + border]) run++;
+                sb.Append($"M{x + quiet} {y + quiet}h{run}v1h-{run}z");
+                x += run - 1;
+            }
+        }
+        sb.Append("\"/></svg>");
+        return sb.ToString();
+    }
+
+    /// <summary>
     /// Where each label goes: sheet number (0-based) and position (1-30, row by row). The first
     /// sheet uses only <paramref name="first"/> (positions still free on a part-used sheet, in the
     /// order to fill them; null or empty = the whole sheet); later sheets are whole new ones.
@@ -117,7 +185,7 @@ public static class Labels
     }
 
     /// <summary>The printable page: one letter-size sheet per <c>section</c>, the labels where <see cref="Place"/> puts them.</summary>
-    public static string Sheet(string job, IReadOnlyList<PieceLabel> labels, IReadOnlyList<int>? first, string title)
+    public static string Sheet(string job, IReadOnlyList<PieceLabel> labels, IReadOnlyList<int>? first, string title, LabelStyle style = LabelStyle.Barcode)
     {
         var spots = Place(labels.Count, first);
         var sheets = spots.Count == 0 ? 0 : spots[^1].Sheet + 1;
@@ -137,8 +205,8 @@ public static class Labels
                 var slot = spots[i].Position - 1;
                 var col = slot % 3;
                 var row = slot / 3;
-                sb.Append($"<div class=\"lab\" data-pos=\"{slot + 1}\" style=\"left:{Inch(0.1875 + col * 2.75)};top:{Inch(0.5 + row * 1.0)}\">");
-                sb.Append(LabelBody(l));
+                sb.Append($"<div class=\"lab {StyleClass(style)}\" data-pos=\"{slot + 1}\" style=\"left:{Inch(0.1875 + col * 2.75)};top:{Inch(0.5 + row * 1.0)}\">");
+                sb.Append(LabelBody(l, style));
                 sb.Append("</div>");
             }
             sb.Append("</section>");
@@ -147,10 +215,26 @@ public static class Labels
         return sb.ToString();
     }
 
+    static string StyleClass(LabelStyle style) => style == LabelStyle.Qr ? "qrl" : "bcl";
+
+    static string Weight(PieceLabel l) => l.Weight is { } w ? $"{Math.Round(w).ToString("#,0", CultureInfo.InvariantCulture)} lbs" : "— lbs";
+
     // What is inside one label (the same on the sheet and in the preview).
-    static string LabelBody(PieceLabel l)
+    static string LabelBody(PieceLabel l, LabelStyle style)
     {
-        var weight = l.Weight is { } w ? $"{Math.Round(w).ToString("#,0", CultureInfo.InvariantCulture)} lbs" : "— lbs";
+        var weight = Weight(l);
+        if (style == LabelStyle.Qr)
+        {
+            var seq = l.Sequence == "" ? "—" : l.Sequence;
+            return QrSvg(l.Mark)
+                + "<div class=\"info\">"
+                + $"<div class=\"mk fit\"><b>{Esc(l.Mark)}</b></div>"
+                + $"<div class=\"row fit\"><span>SEQ {Esc(seq)}</span><span>PC {l.Index} of {l.Of}</span></div>"
+                + $"<div class=\"desc fit\"><span>{Esc(l.Description ?? "")}</span></div>"
+                + $"<div class=\"row fit\"><span>{(l.Length is null ? "" : $"L {Esc(l.Length)}")}</span><span>{weight}</span></div>"
+                + $"<div class=\"job fit\"><span>JOB {Esc(l.Job)}</span></div>"
+                + "</div>";
+        }
         return BarcodeSvg(l.Code)
             + $"<div class=\"val fit\"><span>{Esc(l.Code)}</span></div>"
             + $"<div class=\"mk fit\"><b>{Esc(l.Mark)}</b><span>SEQ {Esc(l.Sequence == "" ? "—" : l.Sequence)}</span></div>"
@@ -162,12 +246,12 @@ public static class Labels
     /// One label drawn exactly as it prints (same HTML, CSS and auto-fit), blown up to fill the
     /// width of the frame it's shown in. For the Labels tab's preview.
     /// </summary>
-    public static string Preview(PieceLabel l)
+    public static string Preview(PieceLabel l, LabelStyle style = LabelStyle.Barcode)
     {
         var sb = new StringBuilder();
         sb.Append("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">");
-        sb.Append($"<title>{Esc(l.Code)}</title><style>{Css}{PreviewCss}</style></head><body>");
-        sb.Append($"<div class=\"zoom\"><div class=\"lab\">{LabelBody(l)}</div></div>");
+        sb.Append($"<title>{Esc(l.Key)}</title><style>{Css}{PreviewCss}</style></head><body>");
+        sb.Append($"<div class=\"zoom\"><div class=\"lab {StyleClass(style)}\">{LabelBody(l, style)}</div></div>");
         sb.Append($"<script>{FitScript}{PreviewScript}</script></body></html>");
         return sb.ToString();
     }
@@ -217,6 +301,14 @@ public static class Labels
         .mk b { font-weight: 900; }
         .mk span { font-size: 0.78em; }
         .desc { height: 0.12in; font-size: 7.5pt; }
+        .qrl { flex-direction: row; align-items: center; gap: 0.06in; padding: 0.05in 0.1in 0.05in 0.06in; }
+        .qr { display: block; flex: none; width: 0.9in; height: 0.9in; }
+        .qr path { fill: #000; }
+        .info { flex: 1 1 auto; min-width: 0; height: 0.9in; display: flex; flex-direction: column; justify-content: space-between; border-left: 0.012in solid #000; padding-left: 0.07in; }
+        .qrl .mk { height: 0.27in; font-size: 18pt; }
+        .qrl .row { height: 0.15in; justify-content: space-between; gap: 0.08in; font-size: 9pt; }
+        .qrl .desc { height: 0.12in; font-size: 7.5pt; }
+        .qrl .job { height: 0.12in; font-size: 7.5pt; }
         .foot { height: 0.13in; justify-content: space-between; gap: 0.08in; font-size: 8.5pt; }
         @media print { .noprint { display: none; } }
         """;
