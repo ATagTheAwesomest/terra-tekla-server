@@ -2044,7 +2044,8 @@ const labels = {
   job: '',
   mode: 'all', // all | asm | qty | codes
   style: localStorage.getItem('terra.labels.style') === 'qr' ? 'qr' : 'barcode', // barcode (piece code) | qr (assembly number)
-  asmText: '', // assemblies typed: "10121601-10121610, 10121615, 1012*"
+  asmText: '', // assemblies typed: "10121601-10121610, 10121615, 1012*, 52312003-4"
+  eachText: '', // how many stickers each assembly gets when typed without a -n (blank = all its pieces)
   qtyText: '', // assemblies with how many of each: "10121601 4" a line, or the same mark pasted 4 times
   seqText: '', // only these sequences (all, asm)
   pcsText: '', // only these pieces, "n of N" (all, asm)
@@ -2175,6 +2176,57 @@ function pickQty(list, text) {
   return { out, missing, short: [...short].map(([m, n]) => `${m} (has ${n})`) };
 }
 
+// "52312003-4": how many stickers of that assembly. Only a whole number after the last dash counts,
+// and only when the part before it is a mark the job has. A number as long as the mark is a range end
+// (10121601-10121610), and a mark that is the job's own (1001-C1) is never split.
+function countItem(tok, marks) {
+  const up = tok.toUpperCase();
+  if (marks.has(up)) return null;
+  const m = up.match(/^(.+)-(\d+)$/);
+  if (!m || !marks.has(m[1]) || m[2].length >= m[1].length) return null;
+  return { mark: m[1], count: Number(m[2]) };
+}
+
+// Assemblies: the labels of the marks typed (ranges, wildcards, or mark-count). A mark typed with a
+// count takes that many of its pieces; the rest take `each` (blank = all). `from` is the pick so far
+// (after Only sequences), `all` the whole job, used to say what was typed and matched nothing.
+// Returns { out, missed: [tok], short: ["MARK (has N)"] }.
+function pickAsm(all, from, text, each) {
+  const up = (s) => String(s).toUpperCase();
+  const marks = new Set(all.map((l) => up(l.mark)));
+  const tests = pickTokens(text).map((tok) => {
+    const c = countItem(tok, marks);
+    return c
+      ? { tok, count: c.count, test: (v) => up(v) === c.mark, hit: false }
+      : { tok, count: null, test: tokenTest(tok), hit: false };
+  });
+  const explicit = new Map(); // mark -> count typed
+  const picked = new Set(); // marks matched without a count
+  for (const t of tests) {
+    for (const l of all) {
+      if (!t.test(l.mark)) continue;
+      t.hit = true;
+      if (t.count != null) explicit.set(up(l.mark), t.count);
+      else picked.add(up(l.mark));
+    }
+  }
+  const cap = (k) => explicit.get(k) ?? (each || Infinity);
+  const seen = new Map();
+  const out = from.filter((l) => {
+    const k = up(l.mark);
+    if (!explicit.has(k) && !picked.has(k)) return false;
+    const n = seen.get(k) ?? 0;
+    seen.set(k, n + 1);
+    return n < cap(k);
+  });
+  const short = [];
+  for (const k of new Set([...explicit.keys(), ...(each ? picked : [])])) {
+    const have = from.filter((l) => up(l.mark) === k).length;
+    if (cap(k) > have) short.push(`${k} (has ${have})`);
+  }
+  return { out, missed: tests.filter((t) => !t.hit).map((t) => t.tok), short };
+}
+
 // The pick before ticks: { list, missed: { what, items }[], hint }.
 function labelsBase() {
   const missed = [];
@@ -2183,9 +2235,18 @@ function labelsBase() {
   if (labels.mode === 'all') list = labels.all;
   else if (labels.mode === 'asm') {
     if (!pickTokens(labels.asmText).length) hint = 'Type the assemblies to print.';
-    const r = pickBy(labels.all, labels.asmText, 'mark');
+    let from = labels.all;
+    if (pickTokens(labels.seqText).length) {
+      const r = pickBy(from, labels.seqText, 'sequence');
+      from = r.out;
+      if (r.missed.length) missed.push({ what: 'No sequence', items: r.missed });
+    }
+    const r = pickAsm(labels.all, from, labels.asmText, Math.max(0, Math.floor(Number(labels.eachText) || 0)));
     list = r.out;
     if (r.missed.length) missed.push({ what: 'No assembly', items: r.missed });
+    if (r.short.length) hint = `Asked for more than there are of ${r.short.join(', ')}: printing all of ${r.short.length === 1 ? 'it' : 'them'}.`;
+    if (pickTokens(labels.pcsText).length) list = pickBy(list, labels.pcsText, 'index').out;
+    return { list, missed, hint };
   } else if (labels.mode === 'qty') {
     if (!qtyLines(labels.qtyText).items.length) hint = 'Paste or type the assemblies, each with how many: 10121601 4.';
     let from = labels.all;
@@ -2324,7 +2385,7 @@ function labelsPickHtml() {
       <div class="field"><label for="labels-pcs">Only pieces (QTY n of N)</label>
         <input id="labels-pcs" type="text" inputmode="numeric" autocomplete="off" spellcheck="false" placeholder="all, e.g. 1-3, 7" value="${esc(labels.pcsText)}"></div>
     </div>`;
-  const how = '<p class="hint">Commas between, a dash for a range, <code>*</code> for anything: <code>10121601-10121610, 10121615, 1012*</code></p>';
+  const how = '<p class="hint">Commas between, a dash for a range, <code>*</code> for anything: <code>10121601-10121610, 10121615, 1012*</code>. A number after an assembly is how many stickers of it: <code>52312003-4</code> prints 4.</p>';
   if (labels.mode === 'all') return `<p>Every piece of the job, by assembly and sequence.</p>${filters}`;
   if (labels.mode === 'qty') {
     return `<div class="field"><label for="labels-qty">Assemblies and how many of each (paste or type, one a line)</label>
@@ -2344,6 +2405,9 @@ function labelsPickHtml() {
   return `<div class="field"><label for="labels-asm">Assemblies (marks)</label>
       <input id="labels-asm" class="big-input" type="text" autocomplete="off" spellcheck="false" placeholder="10121601-10121610, 10121615" value="${esc(labels.asmText)}"></div>
     ${how}
+    <div class="pick-fields"><div class="field narrow"><label for="labels-each">How many each (blank = all pieces)</label>
+      <input id="labels-each" type="number" min="0" inputmode="numeric" autocomplete="off" placeholder="all" value="${esc(labels.eachText)}"></div></div>
+    <p class="hint">The default for assemblies typed without a number after them.</p>
     <details class="asm-list"><summary>Or tap them: the job’s ${num(labels.info.marks.length)} assembl${labels.info.marks.length === 1 ? 'y' : 'ies'}</summary><div class="chips">${chips}</div></details>
     ${filters}`;
 }
@@ -2578,7 +2642,7 @@ async function labelsChange(el) {
 }
 
 function labelsInput(el) {
-  const field = { 'labels-asm': 'asmText', 'labels-seq': 'seqText', 'labels-pcs': 'pcsText', 'labels-codes': 'codesText', 'labels-qty': 'qtyText' }[el.id];
+  const field = { 'labels-asm': 'asmText', 'labels-each': 'eachText', 'labels-seq': 'seqText', 'labels-pcs': 'pcsText', 'labels-codes': 'codesText', 'labels-qty': 'qtyText' }[el.id];
   if (!field) return false;
   labels[field] = el.value;
   labels.preview = 0;
