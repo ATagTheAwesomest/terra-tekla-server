@@ -61,6 +61,13 @@ The tab has three steps; on a wide screen step 3 stays on the right while you wo
      `to`) for a range, `*` and `?` as wildcards. A range works when both ends differ in only one
      run of digits (`B1-B12`, `10121601-10121610`); a mark with a dash in it (`1001-C1`) still
      matches itself. Or open **Or tap them** and tap assemblies to add them.
+     A number after an assembly is how many stickers of it: `52312003-4` prints 4 of its pieces
+     (the first 4, like Quantities). It only counts when the part before the dash is a mark the job
+     has and the number is shorter than the mark, so ranges (`10121601-10121610`) and marks with a
+     dash of their own (`1001-C1`) are unchanged. A count larger than the pieces prints all of them
+     and says so.
+   - **How many each** (under the assemblies box): the default for assemblies typed without a
+     number. Blank = all their pieces. A typed number always wins over it.
    - **Quantities**: paste or type assemblies with how many of each, one a line:
      `10121601 4`, `10121601 x 4`, or two columns pasted from a spreadsheet. It prints the first 4
      pieces (1 to 4 of N). A mark on its own is 1, and the same mark again takes the next pieces,
