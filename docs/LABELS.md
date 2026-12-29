@@ -10,7 +10,7 @@ The server makes the labels itself from what it has on file, so PowerFab isn't n
 
 - **Barcode per piece**: a Code 128 barcode of the piece's own code (below).
 - **QR assembly number**: a QR code of just the assembly number (mark), with the piece's details
-  beside it. A job with no piece codes can still print these: its pieces come from the job's BOM
+  beside it, all in bold with a thin rule between the rows. A job with no piece codes can still print these: its pieces come from the job's BOM
   (Asm Qty of each mark and sequence, a revision's quantity winning), so only this style is
   offered for it.
 

@@ -114,6 +114,19 @@ public sealed class LabelTests : IDisposable
     }
 
     [Fact]
+    public void Qr_label_is_bold_and_ruled_between_its_rows()
+    {
+        var l = new PieceLabel("", "10121601", "1012", 9, 11, "BEAM W12X26", 405.5, "TESTTEST", "13 FT 11");
+        var html = Labels.Preview(l, LabelStyle.Qr);
+        Assert.Contains("class=\"lab qrl\"", html);
+        Assert.Contains("class=\"info\"", html);
+        Assert.Contains(".qrl .fit { font-weight: 900; }", html);
+        Assert.Contains(".qrl .info > div + div { border-top", html);
+        Assert.Contains("PC 9 of 11", html);
+        Assert.Contains("L 13 FT 11", html);
+    }
+
+    [Fact]
     public void Qr_label_shows_the_assembly_number_and_a_job_without_codes_takes_pieces_from_the_bom()
     {
         var qr = Labels.QrSvg("10121601");
