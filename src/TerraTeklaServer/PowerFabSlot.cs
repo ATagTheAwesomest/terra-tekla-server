@@ -93,6 +93,20 @@ public static class PowerFabSlot
     }
 
     /// <summary>
+    /// The job's assemblies from a GetAssemblies reply, as BOM-shaped rows for the Labels tab: a mark
+    /// PowerFab has but the job's BOM and piece codes don't still gets its pieces. Only what
+    /// GetAssemblies gives (mark, sequence, quantity, drawing number); description, length and
+    /// weight stay blank rather than guessed.
+    /// </summary>
+    public static List<BomRow> LabelRows(JsonNode? reply)
+    {
+        var rows = new List<BomRow>();
+        foreach (var a in Assemblies(reply))
+            rows.Add(new BomRow(a.MainMark, null, a.Sequence, null, null, null, null, null, null, a.Quantity, null, null, false));
+        return rows;
+    }
+
+    /// <summary>
     /// What writing <paramref name="codes"/> would do, given PowerFab's <paramref name="assemblies"/>
     /// and the codes already <paramref name="written"/>.
     /// </summary>

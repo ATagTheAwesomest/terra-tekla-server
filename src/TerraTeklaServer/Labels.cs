@@ -67,6 +67,9 @@ public static class Labels
             .GroupBy(c => (Mark: CodeList.CleanMark(c.Mark), Seq: c.Sequence?.Trim() ?? ""))
             .OrderBy(g => g.Key.Mark, NumericOrder.Instance)
             .ThenBy(g => g.Key.Seq, NumericOrder.Instance);
+        // A typed count above a mark's known pieces asks for more labels: "mark#seq#n" keys past the
+        // last piece make the extra ones (codeless, with the mark's own description and weight).
+        var asked = wanted is null ? null : MaxAskedPerGroup(wanted);
         var labels = new List<PieceLabel>();
         foreach (var g in groups)
         {
@@ -76,16 +79,33 @@ public static class Labels
                 ? rows.FirstOrDefault(r => (r.Sequence?.Trim() ?? "") == g.Key.Seq) ?? rows[0]
                 : null;
             var members = g.OrderBy(c => c.Code, NumericOrder.Instance).ToList();
-            for (var i = 0; i < members.Count; i++)
+            var total = members.Count;
+            if (asked is not null && asked.TryGetValue((g.Key.Mark.ToUpperInvariant(), g.Key.Seq), out var most))
+                total = Math.Max(total, most);
+            for (var i = 0; i < total; i++)
             {
-                var c = members[i];
-                var label = new PieceLabel(c.Code, g.Key.Mark, g.Key.Seq, i + 1, members.Count,
-                    c.Description ?? fromBom?.Description, c.Weight ?? fromBom?.Weight, job, Blank(fromBom?.Length));
+                var c = i < members.Count ? members[i] : null;
+                var label = new PieceLabel(c?.Code ?? "", g.Key.Mark, g.Key.Seq, i + 1, total,
+                    c?.Description ?? fromBom?.Description, c?.Weight ?? fromBom?.Weight, job, Blank(fromBom?.Length));
                 if (wanted is not null && !wanted.Contains(label.Key)) continue;
                 labels.Add(label);
             }
         }
         return labels;
+    }
+
+    // The most pieces asked for, per mark and sequence, from "mark#seq#n" keys (capped at 10,000).
+    static Dictionary<(string, string), int> MaxAskedPerGroup(IEnumerable<string> keys)
+    {
+        var most = new Dictionary<(string, string), int>();
+        foreach (var k in keys)
+        {
+            var parts = k.Split('#');
+            if (parts.Length != 3 || !int.TryParse(parts[2], out var n) || n < 1) continue;
+            var key = (CodeList.CleanMark(parts[0]).ToUpperInvariant(), parts[1].Trim());
+            if (n > most.GetValueOrDefault(key)) most[key] = Math.Min(n, 10_000);
+        }
+        return most;
     }
 
     /// <summary>

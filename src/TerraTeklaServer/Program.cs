@@ -795,7 +795,17 @@ admin.MapDelete("/jobs/{job}/codes/powerfab", async (string job, IHttpClientFact
 });
 
 // Piece labels for the admin board's Labels tab (Labels.cs, LabelsApi.cs, docs/LABELS.md).
-LabelsApi.Map(admin, store);
+// The labels' fallback source: PowerFab's assemblies for a job (cached a couple of minutes, so the
+// tab's redraws don't each ask PowerFab). Empty when PowerFab can't be reached: the BOM and codes still print.
+async Task<List<BomRow>> LabelRowsFromPowerFab(string job, HttpContext http)
+{
+    if (settings.ConversionUrl == "") return [];
+    var reply = await PowerFabAsync(http.RequestServices.GetRequiredService<IHttpClientFactory>(), "GetAssemblies", new JsonObject { ["JobNumber"] = job }.ToJsonString(), http.RequestAborted, "admin");
+    if (reply.Error is not null || reply.Status >= 400) return [];
+    try { return PowerFabSlot.LabelRows(JsonNode.Parse(reply.Body)); }
+    catch (System.Text.Json.JsonException) { return []; }
+}
+LabelsApi.Map(admin, store, LabelRowsFromPowerFab);
 
 admin.MapGet("/boms", () => store.BomJobs().Select(j => new { job = j.Job, info = j.Info }));
 

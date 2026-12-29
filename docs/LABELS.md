@@ -30,6 +30,11 @@ A job that has piece codes for some marks but not others still lists the rest: a
 only on the BOM (no codes) takes its pieces from Asm Qty. Those pieces have no barcode, so in the
 barcode style each one prints as its assembly-number (QR) label, in the same run.
 
+A typed assembly that the BOM doesn't list still prints when PowerFab has it: the labels take the
+quantity PowerFab gives (GetAssemblies). PowerFab doesn't give a per-piece weight or description
+here, so those stay blank for such marks. A count typed above the pieces the job knows (for
+example `52321010 3` when it has one) prints that many labels in full.
+
 Nothing blocks a print. A typed assembly the job doesn't have, or a code not on its list, is
 named on the tab and left out; everything else still prints. A missing weight, length or
 description prints blank. A BOM mark with no Asm Qty prints one piece.
