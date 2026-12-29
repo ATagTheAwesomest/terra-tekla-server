@@ -2280,6 +2280,12 @@ function labelsBase() {
 // What prints: the pick without the unticked pieces. Nothing while a typed item matched nothing.
 function labelsPick() {
   const base = labelsBase();
+  // Barcode labels need each piece's own code. A BOM-only mark (no codes) is listed, but blocks the
+  // print until the QR style is picked for it.
+  if (labelsStyle() === 'barcode') {
+    const noCode = [...new Set(base.list.filter((l) => !l.code).map((l) => l.mark))];
+    if (noCode.length) base.missed.push({ what: 'No piece code, so no barcode (switch to QR assembly number)', items: noCode });
+  }
   return { ...base, print: base.missed.length ? [] : base.list.filter((l) => !labels.unticked.has(l.key)) };
 }
 
