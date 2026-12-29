@@ -299,4 +299,37 @@ public sealed class LabelTests : IDisposable
         Assert.Equal(HttpStatusCode.OK, preview.StatusCode);
         Assert.Contains("class=\"qr\"", await preview.Content.ReadAsStringAsync());
     }
+
+    [Fact]
+    public void A_typed_count_above_the_known_pieces_makes_the_extra_labels()
+    {
+        var bom = new List<BomRow> { new("52321010", "TL1", "5232", null, null, null, null, null, "PL", 1, null, 12.0, false) };
+        // One piece known; the pick asks for 3 of it.
+        var pick = Labels.For("25-351", [], bom, only: ["52321010#5232#1", "52321010#5232#2", "52321010#5232#3"]);
+        Assert.Equal(["52321010#5232#1", "52321010#5232#2", "52321010#5232#3"], pick.Select(l => l.Key));
+        Assert.All(pick, l => Assert.Equal(3, l.Of));
+        Assert.All(pick, l => Assert.Equal("PL", l.Description));
+        Assert.Equal(12, pick[2].Weight);
+        // Asking for keys past the list leaves the others out.
+        Assert.Equal(["52321010#5232#2"], Labels.For("25-351", [], bom, only: ["52321010#5232#2"]).Select(l => l.Key));
+    }
+
+    [Fact]
+    public void PowerFab_assemblies_fill_in_marks_the_bom_does_not_list()
+    {
+        const string reply = """
+            {"JobNumber":"25-351","Assembly":[
+              {"MainMark":"52312003","DrawingNumber":"52312003","AssemblyQuantity":"4","AssemblySequence":{"Sequence":"5231","Quantity":"4"}},
+              {"MainMark":"52322006","AssemblySequence":[{"Sequence":"5232","Quantity":"2"},{"Sequence":"5233","Quantity":"1"}]}
+            ]}
+            """;
+        var rows = PowerFabSlot.LabelRows(System.Text.Json.Nodes.JsonNode.Parse(reply));
+        Assert.Equal([("52312003", "5231", 4), ("52322006", "5232", 2), ("52322006", "5233", 1)], rows.Select(r => (r.Mark, r.Sequence!, r.Qty!.Value)));
+
+        // Through the labels: the PowerFab marks print their pieces, with no description or weight made up.
+        var all = Labels.For("25-351", [], rows);
+        Assert.Equal(7, all.Count);
+        Assert.All(all, l => Assert.Null(l.Weight));
+        Assert.Equal(["52312003#5231#1", "52312003#5231#2", "52312003#5231#3", "52312003#5231#4"], Labels.For("25-351", [], rows, mark: "52312003").Select(l => l.Key));
+    }
 }

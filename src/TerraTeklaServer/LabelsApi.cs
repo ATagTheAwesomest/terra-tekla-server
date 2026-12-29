@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Text.Json;
 
 namespace TerraTeklaServer;
@@ -20,7 +21,31 @@ public static class LabelsApi
     public static LabelStyle Style(string? style) =>
         string.Equals(style?.Trim(), "qr", StringComparison.OrdinalIgnoreCase) ? LabelStyle.Qr : LabelStyle.Barcode;
 
-    public static void Map(RouteGroupBuilder admin, Store store)
+    // PowerFab's assemblies per job, kept a couple of minutes so the tab's redraws don't each ask PowerFab.
+    static readonly ConcurrentDictionary<string, (DateTime At, List<BomRow> Rows)> powerFabCache = new(StringComparer.OrdinalIgnoreCase);
+    static readonly TimeSpan powerFabTtl = TimeSpan.FromMinutes(2);
+
+    /// <summary>
+    /// The rows labels are made from: the job's BOM, then PowerFab's assemblies for any mark the BOM
+    /// doesn't list, so an assembly on the job always prints (with what PowerFab gives: its quantity).
+    /// </summary>
+    static async Task<List<BomRow>> Rows(Store store, string job, Func<string, HttpContext, Task<List<BomRow>>> powerFab, HttpContext http)
+    {
+        var bom = store.Bom(job);
+        List<BomRow> pf;
+        if (powerFabCache.TryGetValue(job, out var hit) && DateTime.UtcNow - hit.At < powerFabTtl)
+            pf = hit.Rows;
+        else
+        {
+            try { pf = await powerFab(job, http); }
+            catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or InvalidOperationException) { pf = []; }
+            if (pf.Count > 0) powerFabCache[job] = (DateTime.UtcNow, pf);
+        }
+        var listed = new HashSet<(string, string)>(bom.Select(r => (CodeList.CleanMark(r.Mark).ToUpperInvariant(), r.Sequence?.Trim() ?? "")));
+        return [.. bom, .. pf.Where(r => listed.Add((CodeList.CleanMark(r.Mark).ToUpperInvariant(), r.Sequence?.Trim() ?? "")))];
+    }
+
+    public static void Map(RouteGroupBuilder admin, Store store, Func<string, HttpContext, Task<List<BomRow>>> powerFab)
     {
         // The jobs that can print labels: those with piece codes, or with a BOM (QR style from its quantities).
         admin.MapGet("/labels/jobs", () =>
@@ -32,10 +57,10 @@ public static class LabelsApi
         });
 
         // The job's marks with how many pieces (codes) each has, for the picker.
-        admin.MapGet("/jobs/{job}/labels/marks", (string job) =>
+        admin.MapGet("/jobs/{job}/labels/marks", async (string job, HttpContext http) =>
         {
             var codes = store.Codes(job);
-            var labels = Labels.For(job, codes, store.Bom(job));
+            var labels = Labels.For(job, codes, await Rows(store, job, powerFab, http));
             var rows = labels
                 .GroupBy(l => (l.Mark, Seq: l.Sequence))
                 .Select(g => new { mark = g.Key.Mark, sequence = g.Key.Seq, count = g.Count() });
@@ -52,13 +77,13 @@ public static class LabelsApi
         });
 
         // The labels a pick would print (one mark, or chosen codes), to show and tick before printing.
-        admin.MapGet("/jobs/{job}/labels", (string job, string? mark, string? seq) =>
-            Results.Json(Labels.For(job, store.Codes(job), store.Bom(job), mark, seq).Select(View), Json.Options));
+        admin.MapGet("/jobs/{job}/labels", async (string job, string? mark, string? seq, HttpContext http) =>
+            Results.Json(Labels.For(job, store.Codes(job), await Rows(store, job, powerFab, http), mark, seq).Select(View), Json.Options));
 
         // One label drawn as it prints, for the tab's preview: the given code, or the job's first.
-        admin.MapGet("/jobs/{job}/labels/preview", (string job, string? code, string? style) =>
+        admin.MapGet("/jobs/{job}/labels/preview", async (string job, string? code, string? style, HttpContext http) =>
         {
-            var all = Labels.For(job, store.Codes(job), store.Bom(job), only: string.IsNullOrWhiteSpace(code) ? null : [code]);
+            var all = Labels.For(job, store.Codes(job), await Rows(store, job, powerFab, http), only: string.IsNullOrWhiteSpace(code) ? null : [code]);
             return all.Count == 0
                 ? Results.Problem(string.IsNullOrWhiteSpace(code) ? $"Job {job} has no piece codes or BOM quantities." : $"Not on job {job}'s code list: {code}.", statusCode: 404)
                 : Results.Content(Labels.Preview(all[0], Style(style)), "text/html; charset=utf-8");
@@ -66,13 +91,13 @@ public static class LabelsApi
 
         // The printable page. Codes not on the job's list are left out (the tab names them); everything
         // else still prints. A piece with no code of its own prints as an assembly-number label.
-        admin.MapPost("/jobs/{job}/labels/sheet", (string job, LabelRequest body) =>
+        admin.MapPost("/jobs/{job}/labels/sheet", async (string job, LabelRequest body, HttpContext http) =>
         {
             var positions = body.Positions ?? [];
             if (positions.Any(p => p is < 1 or > Labels.PerSheet))
                 return Results.Problem($"A label position is 1 to {Labels.PerSheet}.", statusCode: 400);
             var codes = store.Codes(job);
-            var bom = store.Bom(job);
+            var bom = await Rows(store, job, powerFab, http);
             var style = Style(body.Style);
             List<string>? only = null;
             if (body.Codes is { Count: > 0 })

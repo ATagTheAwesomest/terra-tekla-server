@@ -2149,6 +2149,12 @@ function qtyLines(text) {
   return { items };
 }
 
+// A piece the job has no code for, made for a typed count above the known pieces: n of `of`, with
+// its mark's description and weight. The server prints it from its key (mark#sequence#n).
+function extraPiece(like, n, of) {
+  return { ...like, key: `${like.mark}#${like.sequence}#${n}`, code: '', index: n, of };
+}
+
 // The pieces "Quantities" asks for: per line, the next `count` pieces of the mark not taken yet
 // (by sequence, then piece number), from `list` (already narrowed by Only sequences).
 function pickQty(list, text) {
@@ -2162,7 +2168,6 @@ function pickQty(list, text) {
   const taken = new Map();
   const out = [];
   const missing = [];
-  const short = new Map();
   for (const { mark, count } of qtyLines(text).items) {
     const k = clean(mark);
     const pieces = byMark.get(k);
@@ -2170,10 +2175,11 @@ function pickQty(list, text) {
     const from = taken.get(k) ?? 0;
     const got = pieces.slice(from, from + count);
     out.push(...got);
-    taken.set(k, from + got.length);
-    if (got.length < count) short.set(pieces[0].mark, pieces.length);
+    // Asked for more than the job's known pieces: the rest are made as extra labels, all of them printed.
+    for (let n = from + got.length + 1; n <= from + count; n++) out.push(extraPiece(pieces[0], n, from + count));
+    taken.set(k, from + count);
   }
-  return { out, missing, short: [...short].map(([m, n]) => `${m} (has ${n})`) };
+  return { out, missing, short: [] };
 }
 
 // "52312003-4": how many stickers of that assembly. Only a whole number after the last dash counts,
@@ -2210,7 +2216,8 @@ function pickAsm(all, from, text, each) {
       else picked.add(up(l.mark));
     }
   }
-  const cap = (k) => explicit.get(k) ?? (each || Infinity);
+  // A typed count is what prints, even above the pieces the job knows (the extras are made here).
+  const cap = (k) => (explicit.has(k) ? Infinity : each || Infinity);
   const seen = new Map();
   const out = from.filter((l) => {
     const k = up(l.mark);
@@ -2219,12 +2226,11 @@ function pickAsm(all, from, text, each) {
     seen.set(k, n + 1);
     return n < cap(k);
   });
-  const short = [];
-  for (const k of new Set([...explicit.keys(), ...(each ? picked : [])])) {
-    const have = from.filter((l) => up(l.mark) === k).length;
-    if (cap(k) > have) short.push(`${k} (has ${have})`);
+  for (const [k, count] of explicit) {
+    const have = from.filter((l) => up(l.mark) === k);
+    for (let n = have.length + 1; n <= count && have.length; n++) out.push(extraPiece(have[0], n, count));
   }
-  return { out, missed: tests.filter((t) => !t.hit).map((t) => t.tok), short };
+  return { out, missed: tests.filter((t) => !t.hit).map((t) => t.tok), short: [] };
 }
 
 // The pick before ticks: { list, missed: { what, items }[], hint }.
@@ -2244,7 +2250,6 @@ function labelsBase() {
     const r = pickAsm(labels.all, from, labels.asmText, Math.max(0, Math.floor(Number(labels.eachText) || 0)));
     list = r.out;
     if (r.missed.length) missed.push({ what: 'No assembly', items: r.missed });
-    if (r.short.length) hint = `Asked for more than there are of ${r.short.join(', ')}: printing all of ${r.short.length === 1 ? 'it' : 'them'}.`;
     if (pickTokens(labels.pcsText).length) list = pickBy(list, labels.pcsText, 'index').out;
     return { list, missed, hint };
   } else if (labels.mode === 'qty') {
@@ -2258,7 +2263,6 @@ function labelsBase() {
     const r = pickQty(from, labels.qtyText);
     list = r.out;
     if (r.missing.length) missed.push({ what: 'No assembly', items: r.missing });
-    if (r.short.length) hint = `Asked for more than there are of ${r.short.join(', ')}: printing all of ${r.short.length === 1 ? 'it' : 'them'}.`;
     return { list, missed, hint };
   } else {
     if (!pickTokens(labels.codesText).length) hint = 'Scan, paste or type the barcodes to print.';
