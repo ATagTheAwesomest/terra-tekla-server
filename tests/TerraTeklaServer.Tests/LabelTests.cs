@@ -163,7 +163,8 @@ public sealed class LabelTests : IDisposable
             new("10121603", "TL1", "1013", null, null, null, null, null, "NO QTY", null, null, 1, false),
         };
         var all = Labels.For("26102", [], bom);
-        Assert.Equal(["10121601#1012#1", "10121601#1012#2", "10121601#1012#3", "10121602#1013#1"], all.Select(l => l.Key));
+        // A listed assembly with no quantity still prints, as one piece (never blocks its label).
+        Assert.Equal(["10121601#1012#1", "10121601#1012#2", "10121601#1012#3", "10121602#1013#1", "10121603#1013#1"], all.Select(l => l.Key));
         Assert.All(all, l => Assert.Equal("", l.Code));
         Assert.Equal("20'-3 1/2\"", all[0].Length);
         Assert.Equal((2, 3), (all[1].Index, all[1].Of));
@@ -208,9 +209,10 @@ public sealed class LabelTests : IDisposable
         var chosen = await admin.PostAsJsonAsync("/api/admin/jobs/26102/labels/sheet", new { codes = new[] { "c0000003q1", "C0000003Q1" } });
         Assert.Equal(1, (await chosen.Content.ReadAsStringAsync()).Split("class=\"lab bcl\"").Length - 1);
 
+        // A code not on the job is left out; the rest still prints (the tab names it).
         var typo = await admin.PostAsJsonAsync("/api/admin/jobs/26102/labels/sheet", new { codes = new[] { "C0000003Q1", "NOPE" } });
-        Assert.Equal(HttpStatusCode.BadRequest, typo.StatusCode);
-        Assert.Contains("NOPE", await typo.Content.ReadAsStringAsync());
+        typo.EnsureSuccessStatusCode();
+        Assert.Equal(1, (await typo.Content.ReadAsStringAsync()).Split("class=\"lab bcl\"").Length - 1);
         Assert.Equal(HttpStatusCode.BadRequest, (await admin.PostAsJsonAsync("/api/admin/jobs/26102/labels/sheet", new { positions = new[] { 31 } })).StatusCode);
         Assert.Equal(HttpStatusCode.NotFound, (await admin.PostAsJsonAsync("/api/admin/jobs/26102/labels/sheet", new { mark = "9999-X1" })).StatusCode);
 
@@ -244,5 +246,57 @@ public sealed class LabelTests : IDisposable
         var plain = factory.CreateClient();
         plain.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", Key);
         Assert.Equal(HttpStatusCode.Forbidden, (await plain.GetAsync("/api/admin/labels/sheet-state")).StatusCode);
+    }
+
+    [Fact]
+    public void Nothing_about_a_missing_field_or_a_missing_code_blocks_an_assembly_label()
+    {
+        // Job 25-351: some marks have per-piece codes, the ones in the BOM only have quantities or none.
+        var codes = new[] { Code("C1", "52318506", "5231", "PL", 5) };
+        var marks = new[] { "52312003", "52312004", "52312010", "52322002", "52322003", "52322006", "52323040", "52342002", "52342003", "52342008" };
+        var bom = marks.Select((m, i) => new BomRow(m, "TL1", "5231", null, null, null, null, null, null, i % 3 == 0 ? null : i, null, null, false)).ToList();
+        bom.Add(new BomRow("52318506", "TL1", "5231", null, null, null, null, null, null, 15, null, 5.0, false));
+
+        var all = Labels.For("25-351", codes, bom);
+        foreach (var m in marks)
+            Assert.True(all.Any(l => l.Mark == m), $"{m} must have at least one label");
+        Assert.Single(all, l => l.Mark == "52312003"); // no Asm Qty = one piece
+        Assert.Single(Labels.For("25-351", codes, bom, mark: "52312003"));
+
+        // Barcode style with uncoded pieces: each prints as its assembly-number label, nothing refused.
+        var html = Labels.Sheet("25-351", all, null, "Labels", LabelStyle.Barcode);
+        Assert.Contains("class=\"lab qrl\"", html);
+        Assert.Contains("class=\"lab bcl\"", html);
+        foreach (var m in marks)
+            Assert.Contains($"aria-label=\"{m}\"", html);
+        Assert.Contains("class=\"bars\"", html); // the coded piece keeps its barcode
+
+        // A missing weight or length prints blank, not a placeholder.
+        var blank = Labels.Preview(new PieceLabel("", "52312003", "5231", 1, 1, null, null, "25-351"), LabelStyle.Qr);
+        Assert.DoesNotContain("— lbs", blank);
+        Assert.DoesNotContain("lbs", blank);
+    }
+
+    [Fact]
+    public async Task Assembly_labels_print_for_a_partly_coded_job_in_barcode_style_and_ignore_unknown_codes()
+    {
+        var admin = await Admin();
+        var text = "Barcode,Assembly,Sequence,Description,Weight (lbs)\nC0000101Q1,52318506,5231,PL,5\n";
+        (await admin.PostAsJsonAsync("/api/admin/jobs/25-351/codes/import", new { text })).EnsureSuccessStatusCode();
+        // A BOM with the assemblies that have no codes.
+        var bomText = "Assembly,Transmittal,Sequence,Asm Qty,Asm Wt Ea (lbs),Asm Description\n52312003,TL1,5231,4,12,ANGLE\n52312004,TL1,5231,,8,ANGLE\n52318506,TL1,5231,15,5,PL\n";
+        var upload = new ByteArrayContent(System.Text.Encoding.UTF8.GetBytes(bomText));
+        upload.Headers.Add("X-File-Name", "bom.csv");
+        (await admin.PostAsync("/api/admin/jobs/25-351/bom", upload)).EnsureSuccessStatusCode();
+
+        var sheet = await admin.PostAsJsonAsync("/api/admin/jobs/25-351/labels/sheet", new { mark = "52312003", seq = "5231", style = "barcode", codes = new[] { "52312003#5231#1", "NOPE" } });
+        Assert.Equal(HttpStatusCode.OK, sheet.StatusCode);
+        var html = await sheet.Content.ReadAsStringAsync();
+        Assert.Contains("aria-label=\"52312003\"", html);
+        Assert.Contains("PC 1 of 4", html);
+
+        var preview = await admin.GetAsync("/api/admin/jobs/25-351/labels/preview?code=52312004%235231%231&style=barcode");
+        Assert.Equal(HttpStatusCode.OK, preview.StatusCode);
+        Assert.Contains("class=\"qr\"", await preview.Content.ReadAsStringAsync());
     }
 }

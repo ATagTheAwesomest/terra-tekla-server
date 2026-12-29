@@ -90,15 +90,19 @@ public static class Labels
 
     /// <summary>
     /// The pieces a BOM lists, as codeless entries: Asm Qty of each mark and sequence (the last row
-    /// that gives one, so a revision's quantity wins). At most 10,000 pieces to one mark and sequence.
+    /// that gives one, so a revision's quantity wins; a listed mark with none gets 1). At most 10,000
+    /// pieces to one mark and sequence.
     /// </summary>
     static List<PieceCode> FromBom(IReadOnlyList<BomRow> bom)
     {
         var qty = new Dictionary<(string, string), (BomRow Row, int Qty)>();
         foreach (var r in bom)
         {
-            if (r.Qty is not > 0 || CodeList.CleanMark(r.Mark) == "") continue;
-            qty[(CodeList.CleanMark(r.Mark).ToUpperInvariant(), r.Sequence?.Trim() ?? "")] = (r, Math.Min(r.Qty.Value, 10_000));
+            if (CodeList.CleanMark(r.Mark) == "") continue;
+            var key = (CodeList.CleanMark(r.Mark).ToUpperInvariant(), r.Sequence?.Trim() ?? "");
+            if (r.Qty is > 0) qty[key] = (r, Math.Min(r.Qty.Value, 10_000));
+            // A listed assembly with no quantity still prints: one piece, until the BOM says more.
+            else qty.TryAdd(key, (r, 1));
         }
         var pieces = new List<PieceCode>();
         foreach (var (row, n) in qty.Values)
@@ -223,8 +227,9 @@ public static class Labels
                 var slot = spots[i].Position - 1;
                 var col = slot % 3;
                 var row = slot / 3;
-                sb.Append($"<div class=\"lab {StyleClass(style)}\" data-pos=\"{slot + 1}\" style=\"left:{Inch(0.1875 + col * 2.75)};top:{Inch(0.5 + row * 1.0)}\">");
-                sb.Append(LabelBody(l, style));
+                var one = StyleOf(l, style);
+                sb.Append($"<div class=\"lab {StyleClass(one)}\" data-pos=\"{slot + 1}\" style=\"left:{Inch(0.1875 + col * 2.75)};top:{Inch(0.5 + row * 1.0)}\">");
+                sb.Append(LabelBody(l, one));
                 sb.Append("</div>");
             }
             sb.Append("</section>");
@@ -233,9 +238,17 @@ public static class Labels
         return sb.ToString();
     }
 
+    /// <summary>
+    /// The style one label prints in. Barcode style needs a code: a piece without one (a BOM-only
+    /// assembly) prints as its assembly-number label instead, so a mixed pick still prints in full.
+    /// </summary>
+    public static LabelStyle StyleOf(PieceLabel l, LabelStyle style) =>
+        style == LabelStyle.Barcode && l.Code == "" ? LabelStyle.Qr : style;
+
     static string StyleClass(LabelStyle style) => style == LabelStyle.Qr ? "qrl" : "bcl";
 
-    static string Weight(PieceLabel l) => l.Weight is { } w ? $"{Math.Round(w).ToString("#,0", CultureInfo.InvariantCulture)} lbs" : "— lbs";
+    // A missing weight prints blank (never a placeholder, never a refusal).
+    static string Weight(PieceLabel l) => l.Weight is { } w ? $"{Math.Round(w).ToString("#,0", CultureInfo.InvariantCulture)} lbs" : "";
 
     // What is inside one label (the same on the sheet and in the preview).
     static string LabelBody(PieceLabel l, LabelStyle style)
@@ -269,7 +282,8 @@ public static class Labels
         var sb = new StringBuilder();
         sb.Append("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">");
         sb.Append($"<title>{Esc(l.Key)}</title><style>{Css}{PreviewCss}</style></head><body>");
-        sb.Append($"<div class=\"zoom\"><div class=\"lab {StyleClass(style)}\">{LabelBody(l, style)}</div></div>");
+        var one = StyleOf(l, style);
+        sb.Append($"<div class=\"zoom\"><div class=\"lab {StyleClass(one)}\">{LabelBody(l, one)}</div></div>");
         sb.Append($"<script>{FitScript}{PreviewScript}</script></body></html>");
         return sb.ToString();
     }

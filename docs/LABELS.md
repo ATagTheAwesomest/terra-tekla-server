@@ -24,11 +24,15 @@ The server makes the labels itself from what it has on file, so PowerFab isn't n
 
 ![QR labels](img/labels-qr-sheet.png)
 
-The length (L) comes from the BOM's Asm Length; it is left off when the job has no BOM.
+The length (L) comes from the BOM's Asm Length; it is left blank when the job has no BOM.
 
 A job that has piece codes for some marks but not others still lists the rest: a mark and sequence
-only on the BOM (no codes) takes its pieces from Asm Qty. Those pieces have no barcode, so the
-barcode style won't print them until the QR style is picked.
+only on the BOM (no codes) takes its pieces from Asm Qty. Those pieces have no barcode, so in the
+barcode style each one prints as its assembly-number (QR) label, in the same run.
+
+Nothing blocks a print. A typed assembly the job doesn't have, or a code not on its list, is
+named on the tab and left out; everything else still prints. A missing weight, length or
+description prints blank. A BOM mark with no Asm Qty prints one piece.
 
 ## What a barcode label says
 

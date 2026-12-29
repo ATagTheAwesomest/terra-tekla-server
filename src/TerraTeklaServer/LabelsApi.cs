@@ -61,12 +61,11 @@ public static class LabelsApi
             var all = Labels.For(job, store.Codes(job), store.Bom(job), only: string.IsNullOrWhiteSpace(code) ? null : [code]);
             return all.Count == 0
                 ? Results.Problem(string.IsNullOrWhiteSpace(code) ? $"Job {job} has no piece codes or BOM quantities." : $"Not on job {job}'s code list: {code}.", statusCode: 404)
-                : Style(style) == LabelStyle.Barcode && all[0].Code == ""
-                    ? Results.Problem(BarcodeNeedsCodes(job), statusCode: 400)
-                    : Results.Content(Labels.Preview(all[0], Style(style)), "text/html; charset=utf-8");
+                : Results.Content(Labels.Preview(all[0], Style(style)), "text/html; charset=utf-8");
         });
 
-        // The printable page. Codes not on the job's list are refused by name, so a typo shows.
+        // The printable page. Codes not on the job's list are left out (the tab names them); everything
+        // else still prints. A piece with no code of its own prints as an assembly-number label.
         admin.MapPost("/jobs/{job}/labels/sheet", (string job, LabelRequest body) =>
         {
             var positions = body.Positions ?? [];
@@ -77,20 +76,12 @@ public static class LabelsApi
             var style = Style(body.Style);
             List<string>? only = null;
             if (body.Codes is { Count: > 0 })
-            {
                 only = body.Codes.Select(c => c.Trim()).Where(c => c != "").Distinct(StringComparer.OrdinalIgnoreCase).ToList();
-                var known = new HashSet<string>(Labels.For(job, codes, bom).Select(l => l.Key), StringComparer.OrdinalIgnoreCase);
-                var unknown = only.Where(c => !known.Contains(c)).ToList();
-                if (unknown.Count > 0)
-                    return Results.Problem($"Not on job {job}'s code list: {string.Join(", ", unknown.Take(10))}{(unknown.Count > 10 ? $" and {unknown.Count - 10} more" : "")}.", statusCode: 400);
-            }
             var mark = string.IsNullOrWhiteSpace(body.Mark) ? null : body.Mark;
             var seq = mark is null ? null : body.Seq;
             var labels = Labels.For(job, codes, bom, mark, seq, only);
             if (labels.Count == 0)
                 return Results.Problem("Nothing to print: this job has no piece codes (or BOM quantities) for that pick. Add them on the job's page.", statusCode: 404);
-            if (style == LabelStyle.Barcode && labels.Any(l => l.Code == ""))
-                return Results.Problem(BarcodeNeedsCodes(job), statusCode: 400);
             var title = $"Labels {job}" + (mark is null ? "" : $" {CodeList.CleanMark(mark)}") + (only is null ? "" : $" ({labels.Count})");
             return Results.Content(Labels.Sheet(job, labels, positions, title, style), "text/html; charset=utf-8");
         });
@@ -119,9 +110,6 @@ public static class LabelsApi
             return new LabelSheetState([]);
         }
     }
-
-    static string BarcodeNeedsCodes(string job) =>
-        $"Job {job} has no piece codes, so only QR labels (assembly number) can print. Add codes on the job's page for barcode labels.";
 
     static object View(PieceLabel l) => new { key = l.Key, length = l.Length, code = l.Code, mark = l.Mark, sequence = l.Sequence, index = l.Index, of = l.Of, description = l.Description, weight = l.Weight };
 }
