@@ -10,8 +10,9 @@ namespace TerraTeklaServer;
 // - Barcode: a Code 128 barcode of the piece's own code at the top with the value under it, then the
 //   mark and sequence, the description, and "Qty n of N", the weight and the job.
 // - QR: a QR code of the assembly number (mark) on the left, the mark, sequence, piece n of N,
-//   description, length, weight and job on the right. Needs no piece codes: a job without them
-//   takes its pieces from the BOM (Asm Qty of each mark and sequence).
+//   description, length, weight and job on the right, all in bold with a thin rule between the
+//   rows. Needs no piece codes: a job without them takes its pieces from the BOM (Asm Qty of each
+//   mark and sequence).
 // The sheet is positioned in inches, so it prints at 100 % on the label stock. See docs/LABELS.md.
 
 /// <summary>Which label to print: the piece's own code as a Code 128 barcode, or the assembly number as a QR code.</summary>
@@ -305,10 +306,12 @@ public static class Labels
         .qr { display: block; flex: none; width: 0.9in; height: 0.9in; }
         .qr path { fill: #000; }
         .info { flex: 1 1 auto; min-width: 0; height: 0.9in; display: flex; flex-direction: column; justify-content: space-between; border-left: 0.012in solid #000; padding-left: 0.07in; }
+        .qrl .fit { font-weight: 900; }
         .qrl .mk { height: 0.27in; font-size: 18pt; }
         .qrl .row { height: 0.15in; justify-content: space-between; gap: 0.08in; font-size: 9pt; }
         .qrl .desc { height: 0.12in; font-size: 7.5pt; }
         .qrl .job { height: 0.12in; font-size: 7.5pt; }
+        .qrl .info > div + div { border-top: 0.01in solid #000; padding-top: 0.01in; }
         .foot { height: 0.13in; justify-content: space-between; gap: 0.08in; font-size: 8.5pt; }
         @media print { .noprint { display: none; } }
         """;
