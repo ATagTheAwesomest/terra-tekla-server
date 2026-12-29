@@ -26,6 +26,10 @@ The server makes the labels itself from what it has on file, so PowerFab isn't n
 
 The length (L) comes from the BOM's Asm Length; it is left off when the job has no BOM.
 
+A job that has piece codes for some marks but not others still lists the rest: a mark and sequence
+only on the BOM (no codes) takes its pieces from Asm Qty. Those pieces have no barcode, so the
+barcode style won't print them until the QR style is picked.
+
 ## What a barcode label says
 
 ```

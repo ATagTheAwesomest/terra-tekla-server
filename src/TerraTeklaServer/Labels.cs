@@ -52,8 +52,17 @@ public static class Labels
             .ToDictionary(g => g.Key, g => g.ToList(), StringComparer.OrdinalIgnoreCase);
         var list = codes as IReadOnlyCollection<PieceCode> ?? codes.ToList();
         // No piece codes: one piece per Asm Qty of each mark and sequence in the BOM, without codes.
+        // With some codes: a mark and sequence the BOM lists but no code covers still gets its pieces
+        // (without codes), so it shows in the picker. Only the QR style can print those.
+        var bomPieces = FromBom(bom ?? []);
         if (list.Count == 0)
-            list = FromBom(bom ?? []);
+            list = bomPieces;
+        else
+        {
+            var coded = list.Select(c => (Mark: CodeList.CleanMark(c.Mark), Seq: c.Sequence?.Trim() ?? ""))
+                .ToHashSet(new MarkSeqComparer());
+            list = [.. list, .. bomPieces.Where(p => !coded.Contains((p.Mark, p.Sequence?.Trim() ?? "")))];
+        }
         var groups = list
             .GroupBy(c => (Mark: CodeList.CleanMark(c.Mark), Seq: c.Sequence?.Trim() ?? ""))
             .OrderBy(g => g.Key.Mark, NumericOrder.Instance)
@@ -96,6 +105,14 @@ public static class Labels
             for (var i = 0; i < n; i++)
                 pieces.Add(new PieceCode(0, "", CodeList.CleanMark(row.Mark), row.Sequence?.Trim(), "bom", "", null));
         return pieces;
+    }
+
+    sealed class MarkSeqComparer : IEqualityComparer<(string Mark, string Seq)>
+    {
+        public bool Equals((string Mark, string Seq) a, (string Mark, string Seq) b) =>
+            string.Equals(a.Mark, b.Mark, StringComparison.OrdinalIgnoreCase) && a.Seq == b.Seq;
+
+        public int GetHashCode((string Mark, string Seq) k) => StringComparer.OrdinalIgnoreCase.GetHashCode(k.Mark) ^ k.Seq.GetHashCode();
     }
 
     static string? Blank(string? s) => string.IsNullOrWhiteSpace(s) ? null : s.Trim();

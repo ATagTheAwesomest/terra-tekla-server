@@ -88,6 +88,27 @@ public sealed class LabelTests : IDisposable
     }
 
     [Fact]
+    public void A_bom_mark_with_no_codes_still_gets_its_pieces_when_the_job_has_other_codes()
+    {
+        // Job 25-351 shape: some marks have per-piece codes, others (like 52312003) only a BOM row.
+        var codes = new[] { Code("C1", "52318506", "5231", "PL", 5) };
+        var bom = new List<BomRow>
+        {
+            new("52318506", "TL1", "5231", null, null, null, null, null, "PL 3/8", 15, null, 5.0, false),
+            new("52312003", "TL2", "5231", null, null, null, null, null, "ANGLE", 4, null, 12.0, false),
+        };
+
+        var all = Labels.For("25-351", codes, bom);
+        // The coded mark keeps its own code; the BOM-only mark is listed with 4 codeless pieces.
+        Assert.Equal(["", "", "", "", "C1"], all.Select(l => l.Code)); // ordered by mark: 52312003 before 52318506
+        Assert.All(all.Where(l => l.Mark == "52312003"), l => Assert.Equal(("52312003", "5231"), (l.Mark, l.Sequence)));
+        Assert.Equal(["52312003#5231#1", "52312003#5231#2", "52312003#5231#3", "52312003#5231#4"], Labels.For("25-351", codes, bom, mark: "52312003").Select(l => l.Key));
+        Assert.Equal(["C1"], Labels.For("25-351", codes, bom, mark: "52318506").Select(l => l.Code));
+        // A reprint of one of its codeless pieces by key still works.
+        Assert.Equal(["52312003#5231#2"], Labels.For("25-351", codes, bom, only: ["52312003#5231#2"]).Select(l => l.Key));
+    }
+
+    [Fact]
     public void Labels_fill_the_free_positions_then_new_sheets()
     {
         Assert.Equal([(0, 1), (0, 2), (0, 3)], Labels.Place(3, null));
