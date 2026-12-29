@@ -2277,16 +2277,14 @@ function labelsBase() {
   return { list, missed, hint };
 }
 
-// What prints: the pick without the unticked pieces. Nothing while a typed item matched nothing.
+// What prints: the pick without the unticked pieces. Typed items that matched nothing are only
+// reported (they are left out); the rest always prints. A piece with no code of its own prints as its
+// assembly-number label (the server does that), so barcode style never stops a print.
 function labelsPick() {
   const base = labelsBase();
-  // Barcode labels need each piece's own code. A BOM-only mark (no codes) is listed, but blocks the
-  // print until the QR style is picked for it.
-  if (labelsStyle() === 'barcode') {
-    const noCode = [...new Set(base.list.filter((l) => !l.code).map((l) => l.mark))];
-    if (noCode.length) base.missed.push({ what: 'No piece code, so no barcode (switch to QR assembly number)', items: noCode });
-  }
-  return { ...base, print: base.missed.length ? [] : base.list.filter((l) => !labels.unticked.has(l.key)) };
+  const noCode = [...new Set(base.list.filter((l) => !l.code).map((l) => l.mark))];
+  if (labelsStyle() === 'barcode' && noCode.length) base.hint = `${noCode.length === 1 ? 'An assembly with no piece codes prints' : `${noCode.length} assemblies with no piece codes print`} as QR assembly number labels: ${noCode.slice(0, 8).join(', ')}${noCode.length > 8 ? ' …' : ''}.`;
+  return { ...base, print: base.list.filter((l) => !labels.unticked.has(l.key)) };
 }
 
 // The style that prints: a job without piece codes can only print QR labels (assembly number).
@@ -2442,8 +2440,8 @@ function labelsRefresh({ list = true } = {}) {
   const count = pick.print.length;
   const spots = labelsPlace(count);
 
-  $('#labels-pick-note').innerHTML = pick.missed.map((m) => `<p class="error">${esc(m.what)}: <b>${esc(m.items.slice(0, 12).join(', '))}</b>${m.items.length > 12 ? ` and ${num(m.items.length - 12)} more` : ''}. Fix or remove ${m.items.length === 1 ? 'it' : 'them'} to print.</p>`).join('')
-    || (pick.hint ? `<p class="muted">${esc(pick.hint)}</p>` : '');
+  $('#labels-pick-note').innerHTML = pick.missed.map((m) => `<p class="error">${esc(m.what)}: <b>${esc(m.items.slice(0, 12).join(', '))}</b>${m.items.length > 12 ? ` and ${num(m.items.length - 12)} more` : ''}. Not printed; everything else in the pick is.</p>`).join('')
+    + (pick.hint ? `<p class="muted">${esc(pick.hint)}</p>` : '');
   if (list) $('#labels-pick-list').innerHTML = labelsListHtml(pick);
 
   const onFirst = new Map(spots.filter((s) => s.sheet === 0).map((s, i) => [s.pos, i + 1]));
